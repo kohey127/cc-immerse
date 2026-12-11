@@ -19,14 +19,18 @@ declare module 'claude-code' {
       tr: StateFamily<Tr | null>
       /** What the person typed, by a hash of the English that was sent in its place. */
       sent: StateFamily<string | null>
+      /** The English that was sent, by a hash of what the person typed: an app's page may keep its row as typed. */
+      sentAs: StateFamily<string | null>
       /** The learned-language version of a message sent as typed, shown under it and never sent; by a hash of the message. */
       shown: StateFamily<string | null>
       /** The live preview above the prompt box; null when the draft needs none. */
       draft: Draft | null
       /** The latest reply, for `/immerse open`: each message of it with its text. Kept here, not in the module, because a setting written loads the module again. */
       latest: { id: string; text: string }[]
-      /** The settings list above the prompt, while `/immerse` has it open: which list shows (`main`, or a row's key) and the row the keyboard is on. Null when closed. */
-      menu: { view: string; cursor: string } | null
+      /** The settings form above the prompt, while `/immerse` has it open: which list shows (`main`, or a row's key) and which page of a row's choices. Null when closed. Kept here because a setting written loads the module again. */
+      menu: { view: string; page: number } | null
+      /** The app pages on screen (desktop, vscode, mobile), by client id. Kept here because a setting written loads the module again, and a page on screen does not attach again. */
+      pages: string[]
     }
   }
 }

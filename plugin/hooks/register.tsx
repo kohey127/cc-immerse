@@ -3,58 +3,71 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Draft, Tr } from '../types'
 import { againFixSystem, againSystem, asText, fixSystem, isFixMalformed, isMistranslated, judgeSystem, pairOf, readFix, readJudgement, replyNote, spokenText, systemVoiceOf, tableSystem, voiceOf, toTargetSystem, translateSystem } from './lang'
 import type { Pair } from './lang'
-import { hasRoomForTable, samplesOf, settingsRows } from './menu'
-import type { Preview, Row, Values } from './menu'
+import { hasRoomForPreview, hasRoomForTable, pageOf, samplesOf, settingsRows } from './menu'
+import type { Row, Values } from './menu'
 import { isWithClaudeInTarget, levelOf, readSettings } from './settings'
 import type { Settings } from './settings'
-import { fixKey, hash, isMostlyOther, isQuote, isTable, languageOf, linesOf, piecesOf, split, tableLines, tablesBeside, widthOf, wrap, wrappedTableLines } from './text'
+import { asideOf, fixKey, hash, isMostlyOther, isQuote, isTable, languageOf, linesOf, piecesOf, split, tableLines, tablesBeside, widthOf, wrap, wrappedTableLines } from './text'
 import type { Chunk, Piece } from './text'
 
 const OPEN = { plugin: 'cc-immerse', key: 'open' } as const
 const TR = { plugin: 'cc-immerse', key: 'tr' } as const
 const SENT = { plugin: 'cc-immerse', key: 'sent' } as const
 const SHOWN = { plugin: 'cc-immerse', key: 'shown' } as const
+const SENT_AS = { plugin: 'cc-immerse', key: 'sentAs' } as const
 const DRAFT = { plugin: 'cc-immerse', key: 'draft' } as const
 const LATEST = { plugin: 'cc-immerse', key: 'latest' } as const
 const MENU = { plugin: 'cc-immerse', key: 'menu' } as const
+/** The app pages on screen, by client id: the roster may still list one as it leaves. */
+const PAGES = { plugin: 'cc-immerse', key: 'pages' } as const
 
 // The pair in force and whether the plugin acts at all. Module values, set as the module registers and as
-// the session starts: a session with nobody at its prompt (`claude -p`, a scheduled run) is left alone,
-// so that a script's own prompt is never rewritten.
+// the session starts: a session with nobody at its prompt and no screen attached (`claude -p`, a scheduled
+// run) is left alone, so that a script's own prompt is never rewritten. Claude Code Desktop starts its session
+// as an SDK host, with no prompt of the engine's own: the plugin acts there once the app's screen attaches.
 let pair: Pair = pairOf('', '')
 let settings: Settings = readSettings({})
 /** The language the person and Claude talk in at the level: what a block is taken to be in where its letters cannot say. */
 let spoken: 'native' | 'target' = 'target'
 /** The options as stored: what the settings dialog shows as set now. */
 let stored: Readonly<Record<string, unknown>> = {}
-/** The band above the prompt, by the id its drawing is asked under: where the keyboard is put back after a pick. */
-let band = ''
-
-// The settings list is worked from the prompt box. A plugin cannot give the band the keyboard, and a pane
-// that takes it sits in a column at the right. But a key pressed in the prompt box reaches `prompt.edit`:
-// an arrow does while the box holds more than one line, and Enter does where the caret stands after a
-// backslash, since there it breaks the line and sends nothing. So while the list is open the box holds
-// this line, ending in that backslash, between two empty ones, the caret at its end. The line says what
-// the keys do: the author tried the backslash alone and found it harder to understand.
-const HINT = '↑↓ move · Enter change · ← back · type to close'
-const HINT_LINE = `${HINT} \\`
-const HELD = `\n${HINT_LINE}\n`
-const CARET = 1 + HINT_LINE.length
-/** Whether the list is open, for the hooks a key waits on: they have no time to read the state. Set as the band is drawn. */
-let isMenuOpen = false
 /** The prompt box as last seen. */
 let box = ''
 
-function isHint(text: string): boolean {
-  return text.trim() === HINT_LINE
-}
-
-/** A text without the list's line, should it have been left in the prompt box: it is never sent. */
-function withoutHint(text: string): string {
-  return text.split(HINT_LINE).join('').split(HINT).join('')
-}
-
 let isActive = true
+
+/**
+ * Whether the session has a terminal of its own. Away from one (an app's page), the prompt box is read on a
+ * timer, and notes the app puts before a message are set aside (`asideOf`).
+ */
+let isAtTerminal = true
+
+/**
+ * Whether an app's page (desktop, vscode, mobile) is on screen, holding the prompt box. Only then is the box read: with no page
+ * a read answers an empty box, which would take the line above it away from a draft still there.
+ */
+let isPageOn = false
+/** Whether `begin` has run in this load: a page attaching while the start awaits the roster would run it twice. */
+let isBegun = false
+/** Counts the messages sent from an app's page: a read of the box begun before one went is stale once it answers. */
+let sends = 0
+
+/** The text each reply was last drawn with, by message: a block still being written is not yet translated (an app's page). */
+const written = new Map<string, string>()
+/** How long a reply's text must have rested before its last block is taken to be finished. */
+const WRITING_REST_MS = 1000
+
+/** Switches the plugin on for an app's page: attached, listed at the start, or drawing after a reload. */
+async function onPage($: EngineInterface): Promise<void> {
+  isPageOn = true
+  isActive = true
+  await begin($)
+}
+
+/** Whether a message came from the person: typed at the terminal or in the desktop app (`composer`), or sent by Remote Control. */
+function isPersons(kind: string): boolean {
+  return kind === 'composer' || kind === 'bridge'
+}
 
 /** The pair the other way round: what a text in the native language is translated with, into the learned one. */
 function backPair(): Pair {
@@ -225,66 +238,26 @@ async function switchOn($: EngineInterface): Promise<void> {
   await apply($, values)
 }
 
-/** Puts the line the keys land on in the prompt box, the caret on it. */
-async function holdKeys($: EngineInterface): Promise<void> {
-  await $.prompt.fill({ text: HELD, mode: 'replace', cursor: CARET })
-}
-
-/** Takes the list away, and its line out of the prompt box unless `isTyping`: the box then holds what the person began to type. */
-async function closeMenu($: EngineInterface, isTyping = false): Promise<void> {
-  isMenuOpen = false
+/** Takes the form away. */
+async function closeMenu($: EngineInterface): Promise<void> {
   await $.state.set(MENU, null)
-  if (!isTyping) await $.prompt.fill({ text: '', mode: 'replace' })
 }
 
-/** The keys of the rows the keyboard goes through in the list showing, in order. */
-function stops(menu: { view: string }, rows: readonly Row[]): string[] {
-  const open = rows.find(r => r.key === menu.view)
-  return open ? ['back', ...open.choices.map(c => c.key)] : rows.map(r => r.key)
+/** Shows the form: the settings (`main`), or a page of a row's choices. */
+async function showMenu($: EngineInterface, view: string, page = 0): Promise<void> {
+  await $.state.set(MENU, { view, page })
 }
 
-/** A key pressed in the prompt box while the list is open. */
-async function menuKey($: EngineInterface, key: string): Promise<void> {
-  const menu = (await $.state.get(MENU)).value
-  if (!menu) return
-  const rows = settingsRows(stored, pair, samplesOf(pair))
-  const open = rows.find(r => r.key === menu.view)
-  const keys = stops(menu, rows)
-  const at = Math.max(0, keys.indexOf(menu.cursor))
-  if (key === 'up' || key === 'down') {
-    const next = keys[(at + (key === 'down' ? 1 : keys.length - 1)) % keys.length] as string
-    return void (await $.state.set(MENU, { ...menu, cursor: next }))
-  }
-  if (key === 'left' || key === '0') return open ? showMenu($, 'main', open.key) : closeMenu($)
-  // A number: the row beside it, as if the keyboard were on it.
-  const cursor = /^[1-9]$/.test(key) ? (open ? keys[Number(key)] : keys[Number(key) - 1]) : menu.cursor
-  if (cursor === undefined) return
-  if (cursor === 'back' && open) return showMenu($, 'main', open.key)
-  const choice = open?.choices.find(c => c.key === cursor)
-  if (open && choice) return pressChoice($, open, choice.set)
-  const row = rows.find(r => r.key === cursor)
-  if (row) return pressRow($, row)
-}
-
-/** Shows another list of the settings (`main`, or a row's choices) with the keyboard on `cursor`. */
-async function showMenu($: EngineInterface, view: string, cursor: string): Promise<void> {
-  isMenuOpen = true
-  await $.state.set(MENU, { view, cursor })
-  // Lands only while the band has the keyboard; a number pressed from the prompt leaves it with the prompt.
-  if (band !== '') await $.ui.focus({ requestId: band, key: cursor }).catch(() => undefined)
-}
-
-/** Enter on a row of the settings: a switch flips where it is, any other row shows its choices. */
+/** A row pressed: a switch flips where it is, any other row shows its choices. */
 async function pressRow($: EngineInterface, row: Row): Promise<void> {
-  if (!row.isSwitch) return showMenu($, row.key, row.choices.find(c => c.isNow)?.key ?? 'back')
+  if (!row.isSwitch) return showMenu($, row.key)
   const next = row.choices.find(c => !c.isNow)
-  await $.state.set(MENU, { view: 'main', cursor: row.key })
   if (next) await apply($, next.set)
 }
 
-/** Enter on a choice: back to the list with the keyboard on its row, then the write, which loads the plugin again. */
-async function pressChoice($: EngineInterface, row: Row, values: Values): Promise<void> {
-  await showMenu($, 'main', row.key)
+/** A choice pressed: back to the settings, then the write, which loads the plugin again (the form is kept in the state). */
+async function pressChoice($: EngineInterface, values: Values): Promise<void> {
+  await showMenu($, 'main')
   await apply($, values)
 }
 
@@ -315,6 +288,8 @@ async function previewTick($: EngineInterface): Promise<void> {
     // `sends`: Enter sends the line's text in place of the draft. A correction is shown, never sent.
     let sends = language === 'native' && settings.send === 'target'
     let label = sends ? pair.target.tag : language === 'learning' ? 'FIX' : ''
+    // The band holds the settings form or a draft's line, not both: the form gives way to what is being written.
+    if ((await $.state.get(MENU)).value) await $.state.set(MENU, null)
     await $.state.set(DRAFT, { src: draft, english: kept?.label === label ? kept.english : '', status: 'pending', label, sends })
     let shown: string | null = null
     if (language === 'learning') {
@@ -438,8 +413,12 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
   const half = Math.floor((columns - 6) / 2)
   const isSide = settings.show === 'side' && half >= 40
   const isSlanted = settings.style === 'faint-italic'
-  // A sample shows its mark at rest: nobody points at a preview.
-  const isMarkHidden = settings.markShown === 'hover' && !sample
+  // A sample shows its mark at rest: nobody points at a preview. Nor does anyone on a phone: a finger rests
+  // nowhere, and a hover is shown as a pointer moves.
+  const isMarkHidden = settings.markShown === 'hover' && !sample && e.surface !== 'mobile'
+  // The terminal draws a reply's markdown in the reply's own colour, so a faint table is drawn there from rows
+  // of text. A page draws its own table, faint as asked, where a grid of text would not line up in its font.
+  const isGrid = e.surface === 'terminal'
 
   // Which language is read first. A chunk in the other one changes places with its translation: the translation
   // is drawn as the reply and the reply's own text is what shows beside it, below it or behind the mark.
@@ -494,10 +473,10 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
           )}
     </Text>
   )
-  /** A text holding a table or code, drawn faint: a table from rows of text, since the engine's own keeps the reply's colour. */
+  /** A text holding a table or code, drawn faint: at the terminal a table from rows of text, since the engine's own keeps the reply's colour there. */
   const behindBlock = (text: string, isTableText: boolean) => {
     // A table that fits is drawn as it is; a wider one with its cells wrapped. Both by the plugin, so both grey.
-    const table = isTableText ? (tableLines(text, columns - 4) ?? wrappedTableLines(text, columns - 4)) : null
+    const table = isTableText && isGrid ? (tableLines(text, columns - 4) ?? wrappedTableLines(text, columns - 4)) : null
     if (table) {
       return (
         <Box flexDirection="column">
@@ -510,6 +489,18 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
     return isTableText ? <Markdown text={text} dimColor /> : <Text dimColor>{text}</Text>
   }
 
+  // The reply's text as last drawn, for a block that waits to see whether it is still being written.
+  const whole = chunks.map(c => c.src).join('\n\n')
+  const drawing = `${e.surface}:${view.id}`
+  if (!sample && e.surface !== 'terminal') {
+    written.delete(drawing)
+    written.set(drawing, whole)
+    // The oldest go: a reply long finished is not waited on.
+    for (const key of written.keys()) {
+      if (written.size <= 200) break
+      written.delete(key)
+    }
+  }
   let total = 0
   let openTotal = 0
   const rows = await Promise.all(
@@ -524,7 +515,27 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
       const tr: Tr | null = !u || !isWanted ? null : sample ? { status: 'done', text: sample.translations[i] ?? '' } : ((await $.state.get({ ...TR, id: trId(u.text, u.isToNative) })).value ?? null)
       // Shown with no press: the translation is asked for as the chunk is drawn. Once asked, the state holds
       // it (pending, then done), so drawing the chunk again asks nothing.
-      if (u && (isAlways || needsSwap) && !tr && !sample) $.clock.after(0, () => void translate($, u.text, trId(u.text, u.isToNative), undefined, u.isToNative))
+      // An app's page asks for a reply while it is being written, the text so far each time: there the last
+      // block may still grow, and waits until the reply's text has rested. A block with one after it is done.
+      if (u && (isAlways || needsSwap) && !tr && !sample) {
+        // A block that changes places with its translation does so by the language most of the reply is in,
+        // which is not known until the reply is whole: it waits too.
+        const mayChange = i === chunks.length - 1 || !isAlways
+        const rest = e.surface !== 'terminal' && mayChange ? WRITING_REST_MS : 0
+        $.clock.after(rest, () => {
+          if (rest > 0 && written.get(drawing) !== whole) return
+          void translate($, u.text, trId(u.text, u.isToNative), undefined, u.isToNative)
+        })
+      }
+      // A call a reload cut short leaves `pending` behind, and with no press nothing asks again: once it would
+      // be stale it is asked for once more. Only one still pending: one that came back, or failed, is left.
+      if (u && (isAlways || needsSwap) && tr?.status === 'pending' && !sample) {
+        const asked = tr.at
+        $.clock.after(61_000, async () => {
+          const now = (await $.state.get({ ...TR, id: trId(u.text, u.isToNative) })).value
+          if (now?.status === 'pending' && now.at === asked) await translate($, u.text, trId(u.text, u.isToNative), undefined, u.isToNative)
+        })
+      }
       const done = tr?.status === 'done' ? tr.text : null
       // Until its translation arrives a chunk is read as written, with nothing to open yet.
       const isSwapped = needsSwap && done !== null
@@ -554,7 +565,9 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
           )
       }
 
-      const bullet = i === 0 && view.isFirstOfReply ? '●' : ' '
+      // A drawing of a reply draws the bullet that opens it, as the terminal does; the desktop app opens a reply
+      // with none (seen in the app, 2026-12-07), and an app's page not yet seen is taken to be as the desktop app's.
+      const bullet = i === 0 && view.isFirstOfReply && e.surface === 'terminal' ? '●' : ' '
       // In a sample the mark is text: the keyboard moving through the settings does not stop on it.
       const mark =
         !isPressable || !u ? null : sample ? (
@@ -579,9 +592,10 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
       const front = isSwapped ? (done ?? c.src) : c.src
       // Where both languages always show, a table has the other language's table beside it, as a paragraph
       // has, when both fit half the window; the plugin draws the two from rows of text. Wider, they go one
-      // under the other.
+      // under the other. A page draws the two tables itself, beside each other where the rows would fit.
       const other = !u || !isOpen ? null : isSwapped ? c.src : needsSwap ? null : done
-      const tables = isSide && c.isTable && other !== null ? tablesBeside(front, other, half) : null
+      const laidBeside = isSide && c.isTable && other !== null ? tablesBeside(front, other, half) : null
+      const tables = isGrid ? laidBeside : null
       let block
       if (tables) {
         block = (
@@ -658,16 +672,16 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
 
       return (
         // The keyed Box is the hover area: the chunk with its gutter, what is behind it, and the cells to their right.
-        <Box key={mark && !sample ? `h${i}` : undefined} flexDirection={isBeside || tables ? 'row' : 'column'} marginTop={i === 0 || sample ? 0 : 1}>
-          {isBeside || tables ? (
-            <Box key={tables ? `tables-beside-${i}` : undefined} width={half + 2} flexShrink={0}>
+        <Box key={mark && !sample ? `h${i}` : undefined} flexDirection={isBeside || laidBeside ? 'row' : 'column'} marginTop={i === 0 || sample ? 0 : 1}>
+          {isBeside || laidBeside ? (
+            <Box key={laidBeside ? `tables-beside-${i}` : undefined} width={half + 2} flexShrink={0}>
               {block}
             </Box>
           ) : (
             block
           )}
           {behind && (
-            <Box paddingLeft={2} width={isBeside || tables ? half + 2 : undefined} flexShrink={1}>
+            <Box paddingLeft={2} width={isBeside || laidBeside ? half + 2 : undefined} flexShrink={1}>
               {behind}
             </Box>
           )}
@@ -693,6 +707,54 @@ async function drawReply($: EngineInterface, e: Parameters<EngineInterface['ui']
   )
 }
 
+/** Holds the line above the box, kept from before this load, against the box as it is now; an edit since then has said so already. */
+async function reconcileDraft($: EngineInterface): Promise<void> {
+  let now = ''
+  try {
+    now = (await $.prompt.read()).text
+  } catch {
+    // Nothing answers for the box: it is taken to be empty.
+  }
+  if (isPreviewDue) return
+  latestDraft = now
+  isPreviewDue = true
+}
+
+/**
+ * Away from a terminal the box is read, and a change in it is a draft. Claude Code Desktop reports no edit while
+ * a conversion (Japanese input) is under way, only once it is confirmed; its page's read gives the box as it
+ * stands, the text being converted in it.
+ */
+let isReading = false
+async function watchBox($: EngineInterface): Promise<void> {
+  if (!isPageOn || !settings.hasPreview || isReading) return
+  const sent = sends
+  isReading = true
+  const read = await $.prompt.read().catch(() => null)
+  isReading = false
+  if (!read || !isPageOn || sent !== sends || read.text === box) return
+  const { text } = read
+  box = text
+  await noteDraft($, text)
+}
+
+/** What the plugin sets going once someone is there to see it: at the start of a terminal session, or as an app's screen attaches. */
+async function begin($: EngineInterface): Promise<void> {
+  if (isBegun) return
+  isBegun = true
+  // Loaded again by a setting the form wrote: the line above the box is kept in the session's state, which outlives a reload; the box it came from may
+  // have been sent since. It is held against the box as it is now: a draft still there keeps it. Read after
+  // this hook answers: a screen attaching answers nothing until its attach is done.
+  $.clock.after(0, () => void reconcileDraft($))
+  $.clock.every(250, () => void previewTick($))
+  if (!isAtTerminal) $.clock.every(300, () => void watchBox($))
+  await $.command.register({
+    name: 'immerse',
+    description: 'Show the settings above the prompt. /immerse on, /immerse off: all help at once. /immerse open, /immerse close: the latest reply’s translations',
+    argumentHint: '[on|off|open|close]',
+  })
+}
+
 export const register: Register = (on, options) => {
   pair = pairOf(String(options.nativeLanguage ?? ''), String(options.targetLanguage ?? ''))
   settings = readSettings(options)
@@ -708,24 +770,38 @@ export const register: Register = (on, options) => {
   let recent = new Map<string, Chunk[]>()
 
   on('session.start', async ($, e, next) => {
-    isActive = e.isInteractive
-    if (!isActive) return next(e)
-    // Loaded again by a setting the list wrote: the list is still open, and its line goes back in the prompt box.
-    if ((await $.state.get(MENU)).value) {
-      isMenuOpen = true
-      $.clock.after(0, () => void holdKeys($))
+    // A setting written in an app's session loads the module again after the app's screen has attached.
+    isAtTerminal = e.isInteractive
+    if (e.isInteractive) {
+      isActive = true
+      await begin($)
+    } else if (!isBegun) {
+      // Off while the screens are asked for, unless a page has drawn already: an app's page attaching or
+      // drawing meanwhile switches it on itself.
+      isActive = isPageOn
+      if ((await $.session.surfaces()).some(surface => surface !== 'terminal')) await onPage($)
     }
-    $.clock.every(250, () => void previewTick($))
-    await $.command.register({
-      name: 'immerse',
-      description: 'Show the settings above the prompt. /immerse on, /immerse off: all help at once. /immerse open, /immerse close: the latest reply’s translations',
-      argumentHint: '[on|off|open|close]',
-    })
     return next(e)
   })
 
-  on('session.attach', ($, e, next) => {
-    $.ui.toast(`immerse: a ${e.surface} screen joined`)
+  on('session.attach', async ($, e, next) => {
+    // An app's screen (desktop, vscode, mobile) switches the session on: someone is there to see it. A page
+    // attaches each time the session comes on screen, so it gets no word of it.
+    if (e.surface !== 'terminal') {
+      await onPage($)
+      const pages = (await $.state.get(PAGES)).value ?? []
+      if (!pages.includes(e.clientId)) await $.state.set(PAGES, [...pages, e.clientId])
+    }
+    return next(e)
+  })
+
+  on('session.detach', async ($, e, next) => {
+    if (e.surface !== 'terminal') {
+      // Kept in the session's state: a setting written reloads the module, and a page on screen does not attach again.
+      const pages = ((await $.state.get(PAGES)).value ?? []).filter(id => id !== e.clientId)
+      await $.state.set(PAGES, pages)
+      isPageOn = pages.length > 0
+    }
     return next(e)
   })
 
@@ -740,13 +816,10 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'immerse' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
     if (arg === '') {
-      isMenuOpen = true
-      await $.state.set(MENU, { view: 'main', cursor: 'level' })
-      // After this answer is shown: the command's own line leaves the prompt box first.
-      $.clock.after(0, () => void holdKeys($))
-      return { text: 'Settings are above the prompt: ↑↓ move, Enter change, ← back.', isTextDisplayOnly: true }
+      await showMenu($, 'main')
+      return { text: 'Settings are above the prompt.', isTextDisplayOnly: true }
     }
-    // The shortcuts write what the list writes: there is one place a setting is kept.
+    // The shortcuts write what the form writes: there is one place a setting is kept.
     if (arg === 'on' || arg === 'off') {
       if (arg === 'off') {
         await switchOff($)
@@ -775,28 +848,27 @@ export const register: Register = (on, options) => {
   //   unsure             -> the pair shares its letters: the model says which of the two it is
   //   other              -> it is sent as typed and nothing is done (a third language, code, a word or two)
   on('prompt.submit', async ($, e, next) => {
-    const text = e.text
+    // Claude Code Desktop puts notes for Claude before what was typed: they go on as they came, and only the
+    // rest is the person's message.
+    const { aside, typed: text } = isAtTerminal ? { aside: '', typed: e.text } : asideOf(e.text)
     if (e.command || e.isMeta || !(await isOn($))) return next(e)
-    // Only what the person wrote is the plugin's: typed at the terminal, or sent by Remote Control. A
+    // Only what the person wrote is the plugin's: typed at the terminal or in the desktop app, or sent by Remote Control. A
     // background task's notification, another session's message or a scheduled prompt also arrives here,
     // and was once taken for a message in the native language, sent in English and read aloud at length.
-    if (e.origin && e.origin.kind !== 'composer' && e.origin.kind !== 'bridge') return next(e)
-    // Enter on the list's own line: the row under the keyboard is changed, and nothing is sent.
-    if (isHint(text)) {
-      if (!isMenuOpen) return { drop: '' }
-      // The line goes back in the box first: the change may load the plugin again, and what follows it here is lost.
-      $.clock.after(0, async () => {
-        await holdKeys($)
-        await menuKey($, 'return')
-      })
-      return { drop: '' }
-    }
-    // The list's line left in the box with a message typed beside it is not part of the message.
-    if (text.includes(HINT)) return next({ ...e, text: withoutHint(text).trim() })
-    // A message is on its way: the settings list has done its work and gives the band back.
-    if ((await $.state.get(MENU)).value) {
-      isMenuOpen = false
-      await $.state.set(MENU, null)
+    if (e.origin && !isPersons(e.origin.kind)) return next(e)
+    // The lines under a row are kept by its text: what an earlier send of the same words kept is no longer so.
+    await $.state.set({ ...SENT_AS, id: hash(text.trim()) }, null)
+    await $.state.set({ ...SHOWN, id: hash(text.trim()) }, null)
+    // A message is on its way: the settings form has done its work and gives the band back.
+    if ((await $.state.get(MENU)).value) await $.state.set(MENU, null)
+    // Away from a terminal the box it was typed in is empty now, and nothing says so (Claude Code Desktop):
+    // the line above it goes. A terminal says so as its box empties, and a message from the phone leaves the
+    // draft at the terminal where it was. What follows here still reads the line's last state.
+    // The box is read until the app has emptied it, and still holds what was sent: that is not a new draft.
+    if (!isAtTerminal && e.origin?.kind === 'composer') {
+      sends++
+      box = text
+      await noteDraft($, '')
     }
     const language = languageOf(text, pair)
     if (language === 'other') return next(e)
@@ -841,6 +913,8 @@ export const register: Register = (on, options) => {
       return next(e)
     }
     await $.state.set({ ...SENT, id: hash(prepared.target) }, text)
+    // An app's page had the message as typed before the engine wrote it back as it went: its row may hold either.
+    await $.state.set({ ...SENT_AS, id: hash(text.trim()) }, prepared.target)
     speak($, prepared.target)
     // The person's own words go with the message, beside it and not shown: Claude reads the learned-language
     // version as the message and answers in that language, and has the original for what a translation loses.
@@ -849,204 +923,121 @@ export const register: Register = (on, options) => {
       `The user is practising ${pair.target.name}. Their message in this turn is the ${pair.target.name} version of what they typed in ${pair.native.name}. ` +
       `This is their original wording, given only so that its exact meaning is not lost:\n<original-message language="${pair.native.name}">\n${text}\n</original-message>\n` +
       replyNote(pair.target)
-    return next({ ...e, text: prepared.target, context: [...(e.context ?? []), original] })
+    return next({ ...e, text: aside + prepared.target, context: [...(e.context ?? []), original] })
   })
 
   // While the person types, above the prompt box: a native-language draft's English (what Enter will send),
   // or a learned-language draft as it would read corrected.
   on('prompt.edit', async ($, e, next) => {
-    // While the box holds the list's line, a key is the list's. This hook has 50 ms: the key is acted on
-    // after it answers.
-    if (isHint(e.text)) {
-      const key = e.key && !e.key.ctrl && !e.key.meta ? e.key.key : ''
-      // The box should hold the line between two empty ones, or an arrow has nowhere to go; put right if not.
-      if (isMenuOpen && e.text !== HELD) $.clock.after(0, () => void holdKeys($))
-      if (isMenuOpen && (['up', 'down', 'left', 'right', 'return', 'space'].includes(key) || /^[0-9]$/.test(key))) {
-        $.clock.after(0, () => void menuKey($, key === 'space' || key === 'return' ? 'right' : key))
-        return { text: e.text, cursor: e.cursor }
-      }
-      // Anything else that puts text in, one key or a burst or a paste, is the start of a message: the
-      // list goes, and the box holds what was typed alone.
-      if (e.inputText !== '') {
-        if (isMenuOpen) $.clock.after(0, () => void closeMenu($, true))
-        box = e.inputText
-        await noteDraft($, e.inputText)
-        return next({ ...e, text: '', cursor: 0, start: 0, end: 0 })
-      }
-      // A key that would only take something out of the line: the line stays whole while the list is open.
-      if (isMenuOpen) return { text: e.text, cursor: e.cursor }
-    }
     const after = await next(e)
     box = after.text
-    await noteDraft($, isHint(after.text) ? '' : after.text)
+    await noteDraft($, after.text)
     return after
   })
 
   on('prompt.change', async ($, e, next) => {
     const r = await next(e)
     box = e.text
-    await noteDraft($, isHint(e.text) ? '' : e.text)
-    // The box emptied under the open list: Esc twice. (Enter empties it too, and the engine puts the line
-    // back when the send is dropped, so this waits a moment to see which it was.)
-    if (isMenuOpen && e.text === '') {
-      $.clock.after(250, async () => {
-        if (box !== '' || !isMenuOpen) return
-        const menu = (await $.state.get(MENU)).value
-        if (!menu) return
-        if (menu.view === 'main') return closeMenu($, true)
-        await showMenu($, 'main', menu.view)
-        await holdKeys($)
-      })
-    }
+    await noteDraft($, e.text)
     return r
   })
 
-  // The keyboard moved in the band: the settings list notes the row it is on, and the preview follows.
-  on('ui.focus', { component: 'AbovePrompt' }, async ($, e, next) => {
-    const menu = (await $.state.get(MENU)).value
-    if (menu && e.element && e.element !== menu.cursor) await $.state.set(MENU, { ...menu, cursor: e.element })
-    return next(e)
-  })
 
-  // The settings, while `/immerse` has them open, in place of the line a draft gets: one row a setting, as
-  // `/config` lists its own, and under them a preview of the choice the keyboard is on.
+  // The settings, while `/immerse` has them open, in place of the line a draft gets: one form, the same on
+  // every surface. Buttons alone, the one control every surface draws and presses (a click, a tap, or a digit
+  // in an empty prompt box: the types promise no other key without the band focused); the prompt box is never
+  // used.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
-    band = e.requestId
+    // Loaded again with an app's page on screen, the roster may have said nothing of it (seen in the app);
+    // the page asking for the band says so. A render cannot wait on work: it is set going after this answer.
+    // It may ask before the load's start is heard: a page drawing is no terminal.
+    if (e.surface !== 'terminal' && !isBegun) {
+      isPageOn = true
+      isActive = true
+      isAtTerminal = false
+      $.clock.after(0, () => void onPage($))
+    }
     const menu = (await $.state.get(MENU)).value
-    // Noted for the hooks a key waits on; after a setting reloads the module this is where they learn it again.
-    isMenuOpen = Boolean(menu)
     if (!menu || e.props.hasSurvey || !(await isOn($))) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
     const columns = Math.max(40, e.props.bodyColumns ?? 100)
-    const samples = samplesOf(pair)
-    const rows = settingsRows(stored, pair, samples)
+    const rows = settingsRows(stored, pair)
     const open = rows.find(r => r.key === menu.view)
-    const { cursor } = menu
-    const at = (key: string): string => (cursor === key ? '❯' : ' ')
-    const digit = (i: number): string | undefined => (i < 9 ? String(i + 1) : undefined)
-    // A row with no number is set in by the width a number takes.
-    const lead = (i: number): string => (i < 9 ? '' : '   ')
+    const title = <Text bold>{open ? `Immerse settings › ${open.name}` : 'Immerse settings'}</Text>
 
-    /** The preview of one choice: an exchange at a level, or lines saying what happens. */
-    const preview = async (p: Preview) => {
-      if (p.kind === 'lines') {
-        return (
-          <Box flexDirection="column">
-            {p.lines.map(line => (
-              <Text dimColor={line.isFaint === true}>{line.text}</Text>
-            ))}
-          </Box>
-        )
-      }
-      // An exchange: what is typed, what Claude gets, and its answer as the level draws it. With Claude in
-      // the learned language the answer is in it; in the native one, or with nothing done, Claude answers
-      // in the language it was asked in.
-      const isInTarget = isWithClaudeInTarget(p.level)
-      const drawn = readSettings({ ...stored, readingLevel: p.level })
-      const [said, other] = isInTarget ? [samples.target, samples.native] : [samples.native, samples.target]
-      const [n, t] = [pair.native.name, pair.target.name]
-      // The second block is a table where the band has rows for it under the list, and a sentence where not.
-      const hasTable = hasRoomForTable(e.props.maxRows ?? 0, open ? open.choices.length + 2 : rows.length + 1, drawn.show === 'side')
-      const blocks = (sample: typeof said): readonly string[] => (hasTable ? [sample.reply[0], sample.table] : sample.reply)
+    // A row's choices: one page of them, each its digit, 0 back to the settings, and 9 the next page where
+    // they are more than nine (the languages).
+    if (open) {
+      const { from, to, page, pages } = pageOf(open.choices.length, menu.page ?? 0)
       return (
         <Box flexDirection="column">
-          <Text>{`❯ ${samples.native.asked}`}</Text>
-          {isInTarget && <Text dimColor>{`  ↳ ${samples.target.asked}`}</Text>}
-          <Text dimColor>{`Claude gets: ${isInTarget ? `${samples.target.asked}  (with your ${n} beside it, so no meaning is lost)` : samples.native.asked}`}</Text>
-          <Text dimColor>{`Claude answers in ${isInTarget ? t : n}${p.level === 'Off' ? ', and nothing is done to it' : ''}:`}</Text>
-          {drawn.show === 'never' ? (
-            <Box flexDirection="column">
-              {blocks(said)
-                .flatMap((block, i) => (hasTable && i === 1 ? (tableLines(block, columns - 4) ?? [block]) : [block]))
-                .map(line => (
-                  <Text>{`  ${line}`}</Text>
-                ))}
-            </Box>
-          ) : (
-            await drawReply($, e, {
-              id: 'preview',
-              chunks: blocks(said).map((src, i) => ({ src, isProse: isInTarget, isNative: !isInTarget, isTable: hasTable && i === 1 })),
-              columns: Math.min(columns, 100),
-              isFirstOfReply: false,
-              settings: drawn,
-              pair,
-              // With a table the sentence is the block shown open: an open table would be five rows more.
-              sample: { translations: blocks(other), open: hasTable ? [true, false] : [false, true] },
-            })
-          )}
+          {title}
+          <Button key="back" plain hotkey="0" label="← Back" onPress={() => showMenu($, 'main')} />
+          {open.choices.slice(from, to).map((c, i) => (
+            <Button key={c.key} plain hotkey={String(i + 1)} label={`${c.isNow ? '●' : '○'} ${c.label}${c.about === '' ? '' : ` — ${c.about}`}`} onPress={() => pressChoice($, c.set)} />
+          ))}
+          {pages > 1 && <Button key="more" plain hotkey="9" label={`More › (${page + 1}/${pages})`} onPress={() => showMenu($, open.key, page + 1)} />}
         </Box>
       )
     }
-    const under = open?.choices.find(c => c.key === cursor) ?? rows.find(r => r.key === cursor)?.choices.find(c => c.isNow)
 
-    const nameWidth = Math.max(...rows.map(r => widthOf(r.name))) + 3
-    const list = open ? (
-      // A row's choices. A long list (the languages) goes in three columns, so that it fits the band.
-      (() => {
-        const labelWidth = Math.max(...open.choices.map(c => widthOf(c.label))) + 3
-        const one = (c: Row['choices'][number], i: number) => (
-          <Button
-            key={c.key}
-            plain
-            hotkey={digit(i)}
-            autoFocus={cursor === c.key ? true : undefined}
-            label={`${lead(i)}${at(c.key)} ${c.isNow ? '●' : '○'} ${c.label}${c.about === '' ? '' : `${' '.repeat(Math.max(1, labelWidth - widthOf(c.label)))}${c.about}`}`}
-            onPress={() => pressChoice($, open, c.set)}
-          />
-        )
-        const perColumn = open.choices.length > 9 ? Math.ceil(open.choices.length / 3) : open.choices.length
-        const groups = [0, 1, 2].map(k => open.choices.slice(k * perColumn, (k + 1) * perColumn)).filter(g => g.length > 0)
-        return (
-          <Box flexDirection="column">
-            <Button key="back" plain hotkey="0" autoFocus={cursor === 'back' ? true : undefined} label={`${at('back')} ← Back`} onPress={() => showMenu($, 'main', open.key)} />
-            <Box flexDirection="row" gap={3}>
-              {groups.map((group, k) => (
-                <Box flexDirection="column">{group.map((c, i) => one(c, k * perColumn + i))}</Box>
-              ))}
-            </Box>
-          </Box>
-        )
-      })()
-    ) : (
-      (() => {
-        const one = (r: Row, width: number) => {
-          const i = rows.indexOf(r)
-          return (
-            <Button
-              key={r.key}
-              plain
-              hotkey={digit(i)}
-              autoFocus={cursor === r.key ? true : undefined}
-              label={`${lead(i)}${at(r.key)} ${r.name}${' '.repeat(Math.max(1, width - widthOf(r.name)))}${r.shown}${r.isSwitch ? '' : '  ›'}`}
-              onPress={() => pressRow($, r)}
-            />
-          )
-        }
-        return <Box flexDirection="column">{rows.map(r => one(r, nameWidth))}</Box>
-      })()
-    )
-
+    // The settings, each its digit, 0 to close; under them the level in force as an exchange: what is typed,
+    // what Claude gets, and its answer as the level draws it. With Claude in the learned language the answer
+    // is in it; in the native one, or with nothing done, Claude answers in the language it was asked in.
+    const now = rows.find(r => r.key === 'level')?.choices.find(c => c.isNow)
+    const level = String(now?.set.readingLevel ?? 'Off')
+    const samples = samplesOf(pair)
+    const isInTarget = isWithClaudeInTarget(level)
+    const drawn = readSettings({ ...stored, readingLevel: level })
+    const [said, other] = isInTarget ? [samples.target, samples.native] : [samples.native, samples.target]
+    const [n, t] = [pair.native.name, pair.target.name]
+    // The second block is a table where the band has rows for it under the list, and a sentence where not.
+    const hasTable = hasRoomForTable(e.props.maxRows ?? 0, rows.length + 1, drawn.show === 'side')
+    const blocks = (sample: typeof said): readonly string[] => (hasTable ? [sample.reply[0], sample.table] : sample.reply)
     return (
       <Box flexDirection="column">
         <Box flexDirection="row" gap={3}>
-          <Text bold>{open ? `Immerse settings › ${open.name}` : 'Immerse settings'}</Text>
-          <Text dimColor>{`↑↓ move · Enter ${open ? 'pick' : 'change'} · ← back · or press a number`}</Text>
-          {!open && <Button key="close" plain hotkey="0" autoFocus={cursor === 'close' ? true : undefined} label={`${at('close')} Close`} onPress={() => closeMenu($)} />}
+          {title}
+          <Button key="close" plain hotkey="0" label="Close" onPress={() => closeMenu($)} />
         </Box>
-        {list}
-        {under ? (
+        {rows.map((r, i) => (
+          <Button key={r.key} plain hotkey={String(i + 1)} label={`${r.name}: ${r.shown}${r.isSwitch ? '' : ' ›'}`} onPress={() => pressRow($, r)} />
+        ))}
+        {now && hasRoomForPreview(e.props.maxRows ?? 0, rows.length + 1) && (
           <Box flexDirection="column" marginTop={1}>
-            <Text dimColor>{`Preview · ${open ? under.label : (rows.find(r => r.key === cursor)?.name ?? '')}${under.about === '' || !open ? '' : ` · ${under.about}`}`}</Text>
-            <Box paddingLeft={2}>{await preview(under.preview)}</Box>
-          </Box>
-        ) : (
-          <Box marginTop={1}>
-            <Text dimColor>{cursor === 'back' ? 'Back to the settings.' : 'Closes the settings.'}</Text>
+            <Text dimColor>{`Preview · ${now.label}${now.about === '' ? '' : ` · ${now.about}`}`}</Text>
+            <Box flexDirection="column" paddingLeft={2}>
+              <Text>{`❯ ${samples.native.asked}`}</Text>
+              {isInTarget && <Text dimColor>{`  ↳ ${samples.target.asked}`}</Text>}
+              <Text dimColor>{`Claude gets: ${isInTarget ? `${samples.target.asked}  (with your ${n} beside it, so no meaning is lost)` : samples.native.asked}`}</Text>
+              <Text dimColor>{`Claude answers in ${isInTarget ? t : n}${level === 'Off' ? ', and nothing is done to it' : ''}:`}</Text>
+              {drawn.show === 'never' ? (
+                <Box flexDirection="column">
+                  {blocks(said)
+                    .flatMap((block, i) => (hasTable && i === 1 ? (tableLines(block, columns - 4) ?? [block]) : [block]))
+                    .map(line => (
+                      <Text>{`  ${line}`}</Text>
+                    ))}
+                </Box>
+              ) : (
+                await drawReply($, e, {
+                  id: 'preview',
+                  chunks: blocks(said).map((src, i) => ({ src, isProse: isInTarget, isNative: !isInTarget, isTable: hasTable && i === 1 })),
+                  columns: Math.min(columns, 100),
+                  isFirstOfReply: false,
+                  settings: drawn,
+                  pair,
+                  // With a table the sentence is the block shown open: an open table would be five rows more.
+                  sample: { translations: blocks(other), open: hasTable ? [true, false] : [false, true] },
+                })
+              )}
+            </Box>
           </Box>
         )}
       </Box>
     )
   })
+
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const draft = (await $.state.get(DRAFT)).value
@@ -1065,9 +1056,13 @@ export const register: Register = (on, options) => {
   // Under a typed message, with no press, all dim:
   //   native   -> the row shows what was typed, then `↳` the English that was sent
   //   learning -> `↳` the corrected sentence, then the notes
+  // The person's own row alone: at the terminal it says so (`composer`, or `bridge` from the phone). The
+  // desktop app's page gives `sdk` for a message typed in it and the real origin for every other row (read
+  // from its code), so away from a terminal `sdk` is the person's too.
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
-    const text = e.props.text
-    if (e.props.origin.kind !== 'composer' || !(await isOn($))) return next(e)
+    const text = isAtTerminal ? e.props.text : asideOf(e.props.text).typed
+    const isOwn = isPersons(e.props.origin.kind) || (e.surface !== 'terminal' && e.props.origin.kind === 'sdk')
+    if (!isOwn || !(await isOn($))) return next(e)
     const typed = (await $.state.get({ ...SENT, id: hash(text.trim()) })).value
     const { Box, Text } = $.ui.resolve(e)
 
@@ -1080,6 +1075,23 @@ export const register: Register = (on, options) => {
             <Text dimColor>↳ </Text>
             <Box flexShrink={1}>
               <Text dimColor>{text.trim()}</Text>
+            </Box>
+          </Box>
+        </Box>
+      )
+    }
+
+    // The row holds the message as typed (an app's page), and its learned-language version was sent: that under it.
+    const sentAs = (await $.state.get({ ...SENT_AS, id: hash(text.trim()) })).value
+    if (sentAs) {
+      const row = await next(e)
+      return (
+        <Box flexDirection="column">
+          {row}
+          <Box flexDirection="row" paddingLeft={2}>
+            <Text dimColor>↳ </Text>
+            <Box flexShrink={1}>
+              <Text dimColor>{sentAs}</Text>
             </Box>
           </Box>
         </Box>

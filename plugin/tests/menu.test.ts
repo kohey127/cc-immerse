@@ -1,14 +1,14 @@
-// The settings list `/immerse` shows above the prompt: four rows, the choices of each, what a pick writes,
-// and what the preview under the list shows for the choice the keyboard is on.
+// The settings form `/immerse` shows above the prompt: its rows, the choices of each, what a pick writes,
+// the samples the preview of the level in force is made of, and how a row's choices are paged.
 // Written before hooks/menu.ts was rewritten for the four rows.
 import { expect, test } from 'claude-code/testing'
 
 import { LANGUAGES, pairOf } from '../hooks/lang'
-import { hasRoomForTable, sampleIn, samplesOf, settingsRows } from '../hooks/menu'
+import { hasRoomForPreview, hasRoomForTable, pageOf, sampleIn, samplesOf, settingsRows } from '../hooks/menu'
 import type { Row } from '../hooks/menu'
 
 const JA_EN = pairOf('Japanese', 'English')
-const rows = (options: Record<string, unknown> = {}) => settingsRows(options, JA_EN, samplesOf(JA_EN))
+const rows = (options: Record<string, unknown> = {}) => settingsRows(options, JA_EN)
 const row = (list: Row[], key: string): Row => {
   const found = list.find(r => r.key === key)
   if (!found) throw new Error(`no row ${key} in ${list.map(r => r.key).join(', ')}`)
@@ -27,14 +27,13 @@ test('four rows, each with what is set now; the level says in which language you
   expect(row(rows({ readingLevel: 'Off' }), 'level').shown).toBe('Off')
 })
 
-test('every row has exactly one choice in force, every key is its own, and every choice has a preview', async () => {
+test('every row has exactly one choice in force, and every key is its own', async () => {
   for (const options of [{}, { readingLevel: 'Off', typingHelp: false }, { readingLevel: '1' }]) {
     const list = rows(options)
     const keys = list.flatMap(r => [r.key, ...r.choices.map(c => c.key)])
     expect(new Set(keys).size).toBe(keys.length)
     for (const r of list) {
       expect({ row: r.key, now: r.choices.filter(c => c.isNow).length }).toEqual({ row: r.key, now: 1 })
-      for (const c of r.choices) expect(c.preview.kind === 'exchange' || c.preview.lines.length > 0).toBe(true)
     }
   }
 })
@@ -49,8 +48,6 @@ test('the levels: Off and four, each saying the language with Claude and where t
     ['Level 4', 'With Claude in English · Japanese on click'],
   ])
   expect(level.choices.map(c => c.set)).toEqual([{ readingLevel: 'Off' }, { readingLevel: '1' }, { readingLevel: '2' }, { readingLevel: '3' }, { readingLevel: '4' }])
-  // Each is previewed as an exchange at that level: what is typed, what Claude gets, how the reply is read.
-  expect(level.choices.map(c => (c.preview.kind === 'exchange' ? c.preview.level : null))).toEqual(['Off', '1', '2', '3', '4'])
 })
 
 test('each language row offers every language but the other one of the pair', async () => {
@@ -61,21 +58,19 @@ test('each language row offers every language but the other one of the pair', as
   expect(row(list, 'target').choices.find(c => c.isNow)?.label).toBe('English')
 })
 
-test('help while typing is a switch, and its preview shows the line above the prompt box', async () => {
+test('help while typing is a switch', async () => {
   const help = row(rows(), 'typingHelp')
   expect(help.isSwitch).toBe(true)
   expect(help.choices.map(c => [c.label, c.set])).toEqual([
     ['On', { typingHelp: true }],
     ['Off', { typingHelp: false }],
   ])
-  const on = help.choices[0]?.preview
-  expect(on?.kind === 'lines' && on.lines.some(l => l.text.startsWith('EN ▸ '))).toBe(true)
   expect(row(rows({ typingHelp: false }), 'typingHelp').shown).toBe('Off')
 })
 
 test('a pair other than Japanese and English: the names follow', async () => {
   const pair = pairOf('Korean', 'English')
-  const list = settingsRows({ nativeLanguage: 'Korean', readingLevel: '1' }, pair, samplesOf(pair))
+  const list = settingsRows({ nativeLanguage: 'Korean', readingLevel: '1' }, pair)
   expect(row(list, 'level').shown).toBe('Level 1 · With Claude in Korean')
 })
 
@@ -126,4 +121,25 @@ test('read aloud is a switch: Off with nothing set, Enter turns it On', async ()
   ])
   expect(aloud.shown).toBe('Off')
   expect(row(rows({ readAloud: true }), 'readAloud').shown).toBe('On')
+})
+
+// At a terminal only a bare digit in an empty prompt box presses a band button, so a row's choices are offered
+// nine digits at a time: all of them where they are nine or fewer, else eight a page and 9 for the next.
+test('nine choices or fewer are one page', async () => {
+  expect(pageOf(5, 0)).toEqual({ from: 0, to: 5, page: 0, pages: 1 })
+  expect(pageOf(9, 0)).toEqual({ from: 0, to: 9, page: 0, pages: 1 })
+})
+
+test('more than nine: eight a page, the last holding the rest, and past it the first again', async () => {
+  expect(pageOf(21, 0)).toEqual({ from: 0, to: 8, page: 0, pages: 3 })
+  expect(pageOf(21, 1)).toEqual({ from: 8, to: 16, page: 1, pages: 3 })
+  expect(pageOf(21, 2)).toEqual({ from: 16, to: 21, page: 2, pages: 3 })
+  expect(pageOf(21, 3)).toEqual({ from: 0, to: 8, page: 0, pages: 3 })
+})
+
+test('the preview is left out where the band has no rows for it under the list, and kept where its height is not said', async () => {
+  // The list, then a gap, the title, four lines of the exchange (one may wrap) and up to three of the reply: 10 rows.
+  expect(hasRoomForPreview(16, 6)).toBe(true)
+  expect(hasRoomForPreview(15, 6)).toBe(false)
+  expect(hasRoomForPreview(0, 6)).toBe(true)
 })

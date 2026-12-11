@@ -162,3 +162,29 @@ test('regression: a link in a drawn paragraph is a link that opens where it goes
   expect(((await ui.findAll({ type: 'Link' })) as any[]).length).toBe(2)
   await ui.unmount()
 })
+
+// A surface shows a hover as a pointer moves over it (the types, `BoxHoverProps`); a phone has a finger, which
+// rests nowhere. There the mark beside each block is drawn at rest, so it can be tapped.
+test('on the phone every mark is drawn at rest, not waiting for a pointer to rest on its block', async $ => {
+  const hidden = async (surface: 'terminal' | 'mobile') => {
+    const ui = await $.ui.mount({ ...reply('The first paragraph.\n\nThe second paragraph.'), surface })
+    const boxes = await ui.findAll({ type: 'Box' })
+    const n = boxes.filter((b: any) => b.props.display === 'none').length
+    await ui.unmount()
+    return n
+  }
+  expect(await hidden('terminal')).toBeGreaterThan(0)
+  expect(await hidden('mobile')).toBe(0)
+})
+
+test('regression: away from a terminal a reply has no bullet of its own, as the desktop app draws none before a reply', async $ => {
+  const bullets = async (surface: 'terminal' | 'desktop' | 'vscode' | 'mobile') => {
+    const ui = await $.ui.mount({ ...reply('The first paragraph.\n\nThe second paragraph.'), surface })
+    const n = JSON.stringify(await ui.drawn()).split('●').length - 1
+    await ui.unmount()
+    return n
+  }
+  expect(await bullets('terminal')).toBe(1)
+  // The desktop app's was seen; the other apps' pages are taken to be as it is.
+  for (const surface of ['desktop', 'vscode', 'mobile'] as const) expect(await bullets(surface)).toBe(0)
+})

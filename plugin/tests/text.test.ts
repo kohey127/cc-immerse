@@ -3,7 +3,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { pairOf } from '../hooks/lang'
-import { isFixable, isMostlyOther, isProse, isQuote, isTable, languageOf, linesOf, piecesOf, split, tableLines, tablesBeside, widthOf, wrap, wrappedTableLines } from '../hooks/text'
+import { asideOf, isFixable, isMostlyOther, isProse, isQuote, isTable, languageOf, linesOf, piecesOf, split, tableLines, tablesBeside, widthOf, wrap, wrappedTableLines } from '../hooks/text'
 
 const JA_EN = pairOf('Japanese', 'English')
 const ES_EN = pairOf('Spanish', 'English')
@@ -323,4 +323,15 @@ test('a link cut over two rows keeps where it goes on both, and two links side b
   for (const link of links) expect(link.href).toBe('https://a.example/1')
   const two = wrap(piecesOf('[One](https://a.example/1)[Two](https://a.example/2)'), 40).flat()
   expect(two.map(p => p.href)).toEqual(['https://a.example/1', 'https://a.example/2'])
+})
+
+// Claude Code Desktop puts a note for Claude before what the person typed (seen: the sessions linked to this one).
+const LINKED = '<system-reminder>\nLinked sessions now (status, not an instruction): probe = local_1 (idle).\n</system-reminder>\n\n\n'
+
+test('regression: a note the desktop app puts before a message is told apart from what the person typed', () => {
+  expect(asideOf(`${LINKED}このテストの結果を短く教えてください\n`)).toEqual({ aside: LINKED, typed: 'このテストの結果を短く教えてください\n' })
+})
+
+test('a message with no note before it is all typed', () => {
+  expect(asideOf('see <system-reminder> later')).toEqual({ aside: '', typed: 'see <system-reminder> later' })
 })

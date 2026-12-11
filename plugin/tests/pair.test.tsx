@@ -83,10 +83,53 @@ test('a message the model says is not in the learned language shows nothing', as
   await ui.unmount()
 })
 
-test('a session with nobody at its prompt is left alone', async ($, on) => {
+test('a session with nobody at its prompt and no screen attached (`claude -p`) is left alone', async ($, on) => {
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.surfaces', () => ({ value: [] as const }))
   await $.session.start({ cwd: '/', surface: null, isInteractive: false })
   const ui = await $.ui.mount(reply('The first paragraph.\n\nThe second paragraph.'))
   expect((await ui.findAll({ type: 'Button' })).length).toBe(0)
   await ui.unmount()
 })
+
+// Claude Code Desktop starts its session as an SDK host, so nobody is at a prompt of the engine's own
+// (`isInteractive` false) until the app's screen attaches. Measured on the app's own engine (2.1.335).
+const PARAGRAPHS = 'The first paragraph.\n\nThe second paragraph.'
+
+test('regression: a session the desktop app starts draws replies once its screen attaches', async ($, on) => {
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.attach', (_, e) => ({ clientId: e.clientId }))
+  // No screen yet as the session starts: the app attaches its page afterwards.
+  on('session.surfaces', () => ({ value: [] as const }))
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  const before = await $.ui.mount({ ...reply(PARAGRAPHS), surface: 'desktop' })
+  expect((await before.findAll({ type: 'Button' })).length).toBe(0)
+  await before.unmount()
+  await $.session.attach({ surface: 'desktop', clientId: 'desktop:default' })
+  const ui = await $.ui.mount({ ...reply(PARAGRAPHS), surface: 'desktop' })
+  expect((await ui.findAll({ type: 'Button' })).length).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
+test('a desktop session loaded again by a setting is still on: its screen attached before the load', async ($, on) => {
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.surfaces', () => ({ value: ['desktop'] as const }))
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  const ui = await $.ui.mount({ ...reply(PARAGRAPHS), surface: 'desktop' })
+  expect((await ui.findAll({ type: 'Button' })).length).toBeGreaterThan(0)
+  await ui.unmount()
+})
+
+// Every surface an app draws on switches a session on as it attaches, as the desktop app's does.
+for (const surface of ['vscode', 'mobile'] as const) {
+  test(`a session with nobody at a terminal comes on as a ${surface} screen attaches`, async ($, on) => {
+    on('session.start', (_, e) => ({ cwd: e.cwd }))
+    on('session.attach', (_, e) => ({ clientId: e.clientId }))
+    on('session.surfaces', () => ({ value: [] as const }))
+    await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+    await $.session.attach({ surface, clientId: `${surface}-1` })
+    const ui = await $.ui.mount({ ...reply(PARAGRAPHS), surface })
+    expect((await ui.findAll({ type: 'Button' })).length).toBeGreaterThan(0)
+    await ui.unmount()
+  })
+}

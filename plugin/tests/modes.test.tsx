@@ -239,6 +239,135 @@ test('level 3 in a narrow window: the tables do not fit beside each other and go
   await ui.unmount()
 })
 
+for (const columns of [140, 40]) {
+  test(`regression: in the desktop app a translated table is the page's own table, faint, at ${columns} columns: a grid of text does not line up in its font`, { options: { readingLevel: '3' } }, async ($, on) => {
+    const clock = mock.clock(on)
+    on('model.complete', () => ({ value: { isAnswered: true as const, text: TABLE_JA, usage: USAGE } }))
+    const ui = await $.ui.mount({ ...reply(TABLE, columns), surface: 'desktop' })
+    // The last block of a reply waits there until the text has rested: the page asks while it is written.
+    await clock.advance(2000)
+    await clock.settle()
+    const tables = (await ui.findAll({ type: 'Markdown' })) as any[]
+    expect(tables.map(t => [t.props.text, t.props.dimColor === true])).toEqual([
+      [TABLE, false],
+      [TABLE_JA, true],
+    ])
+    expect(JSON.stringify(await ui.drawn())).not.toContain('┌')
+    await ui.unmount()
+  })
+}
+
+// The desktop app's page asks for a block of a reply while it is still being written, the text so far each
+// time (its code asks for any text that is not empty; drawn so with the app's engine, 2026-12-08: a model
+// call for every piece). The terminal asks for the finished text alone (measured the same day). So away from
+// a terminal the block still being written waits until the text has rested; one with a block after it is done.
+const WRITTEN = ['The build passed on the main branch, and every check ran.', 'Two of the tests are still slow, and they take half of the run.'] as const
+for (const surface of ['desktop', 'vscode', 'mobile'] as const) {
+  test(`regression: on the ${surface} screen a reply being written is translated once a block, not once a piece`, { options: { readingLevel: '3' } }, async ($, on) => {
+    const clock = mock.clock(on)
+    const asked: string[] = []
+    on('model.complete', (_: unknown, e: { prompt: string }) => {
+      asked.push(e.prompt)
+      return { value: { isAnswered: true as const, text: '訳です。', usage: USAGE } }
+    })
+    const whole = WRITTEN.join('\n\n')
+    for (let to = 12; to < whole.length; to += 12) {
+      const ui = await $.ui.mount({ ...reply(whole.slice(0, to), 140), surface })
+      await clock.advance(150)
+      await ui.unmount()
+    }
+    const ui = await $.ui.mount({ ...reply(whole, 140), surface })
+    await clock.advance(5000)
+    await clock.settle()
+    expect(asked.length).toBe(2)
+    expect(asked[0]).toContain(WRITTEN[0])
+    expect(asked[1]).toContain(WRITTEN[1])
+    await ui.unmount()
+  })
+}
+
+// A block changes places with its translation by the language most of the reply is in, and that is known only
+// once the reply is whole: a reply that opens in English and goes on in Japanese is, at level 1, a Japanese one.
+test('regression: in the desktop app, level 1: the English opening of a reply that goes on in Japanese is not translated while the reply is being written', { options: { readingLevel: '1' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  on('model.complete', () => {
+    calls++
+    return { value: { isAnswered: true as const, text: '訳です。', usage: USAGE } }
+  })
+  const opening = 'The build passed on the main branch.'
+  const rest = 'ビルドは通りましたが、統合テストのうち2つがまだ遅く、全体の半分近くを占めています。原因は次のとおりです。'
+  const early = await $.ui.mount({ ...reply(`${opening}\n\nビ`, 140), surface: 'desktop' })
+  await clock.advance(150)
+  await early.unmount()
+  const ui = await $.ui.mount({ ...reply(`${opening}\n\n${rest}`, 140), surface: 'desktop' })
+  await clock.advance(5000)
+  await clock.settle()
+  expect(calls).toBe(0)
+  await ui.unmount()
+})
+
+// At levels 2 and 3 nothing is pressed, so nothing asked again for a translation a reload had cut short: its
+// block stayed at `…`. Found by a second reader of the change (2026-12-08).
+test('regression: level 3, a translation left pending by a reload is asked for again once a minute has passed, with no press', { options: { readingLevel: '3' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  let isCut = true
+  on('model.complete', () => {
+    calls++
+    // The first call never comes back to this load: the reload took it.
+    return isCut ? new Promise(() => undefined) : { value: { isAnswered: true as const, text: '訳です。', usage: USAGE } }
+  })
+  const ui = await $.ui.mount(reply(WRITTEN[0], 140))
+  await clock.advance(10)
+  expect(calls).toBe(1)
+  isCut = false
+  await clock.advance(70_000)
+  await clock.settle()
+  expect(calls).toBe(2)
+  expect(await ui.find({ type: 'Text', text: /訳です/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('level 3, a translation that failed is not asked for again minute after minute', { options: { readingLevel: '3' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  // The answer takes a moment, as a real one does: the block is drawn once while it waits.
+  let fail: (() => void) | undefined
+  on('model.complete', () => {
+    calls++
+    return new Promise(resolve => {
+      fail = () => resolve({ value: { isAnswered: false as const, reason: 'overloaded' } })
+    }) as any
+  })
+  const ui = await $.ui.mount(reply(WRITTEN[0], 140))
+  await clock.advance(10)
+  expect(await ui.find({ type: 'Text', text: /…/ })).toBeDefined()
+  fail?.()
+  await clock.advance(10)
+  await clock.settle()
+  const first = calls
+  expect(first).toBe(1)
+  await clock.advance(300_000)
+  await clock.settle()
+  expect(calls).toBe(first)
+  await ui.unmount()
+})
+
+test('at the terminal, which asks for a finished reply alone, every block is translated as it is drawn, with no wait', { options: { readingLevel: '3' } }, async ($, on) => {
+  const clock = mock.clock(on)
+  let calls = 0
+  on('model.complete', () => {
+    calls++
+    return { value: { isAnswered: true as const, text: '訳です。', usage: USAGE } }
+  })
+  const ui = await $.ui.mount(reply(WRITTEN.join('\n\n'), 140))
+  await clock.advance(10)
+  await clock.settle()
+  expect(calls).toBe(2)
+  await ui.unmount()
+})
+
 // Seen in the author's link-career session at level 1: Claude answered in Japanese and quoted an English draft
 // the author had asked for; the plugin swapped the English for a Japanese translation, so the draft could not
 // be read. A block in the other language inside a reply in the language read first is part of what was said.

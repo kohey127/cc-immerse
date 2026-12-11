@@ -257,6 +257,16 @@ export function languageOf(text: string, pair: Pair): 'native' | 'learning' | 'u
   return kind === 'target' ? 'learning' : 'unsure'
 }
 
+/**
+ * A message as it arrives, cut in two: `aside`, the notes for Claude that Claude Code Desktop puts before what
+ * the person typed (`<system-reminder>` blocks, such as the sessions linked to this one), and `typed`, the rest.
+ * The note goes on to Claude as it came; only what was typed is read, translated or corrected.
+ */
+export function asideOf(text: string): { aside: string; typed: string } {
+  const note = /^(?:\s*<system-reminder>[\s\S]*?<\/system-reminder>)+\s*/.exec(text)
+  return note ? { aside: note[0], typed: text.slice(note[0].length) } : { aside: '', typed: text }
+}
+
 /** The key a correction of `text` is kept under: apart from its translation. */
 export function fixKey(text: string): string {
   return hash('fix:' + text)

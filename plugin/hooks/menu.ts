@@ -1,19 +1,12 @@
-// The settings as `/immerse` lists them above the prompt, the way `/config` lists its own: one row a
-// setting, its value beside it, the choices of a row one Enter away. Under the list a preview shows what
-// the choice under the keyboard does. Pure: built from the stored options (tests/menu.test.ts).
-
+// The settings as `/immerse` shows them above the prompt: one row a setting, its value beside it, the choices
+// of a row in its place, paged nine digits at a time. Under the list a preview shows the level in force. Pure:
+// built from the stored options (tests/menu.test.ts).
 import { LANGUAGES } from './lang'
 import type { Language, Pair } from './lang'
 import { isWithClaudeInTarget, levelOf } from './settings'
 
 /** What a pick writes: options by their field in `plugin.json`. */
 export type Values = Readonly<Record<string, string | boolean>>
-
-/**
- * What the preview shows for a choice: an exchange at a level (what is typed, what Claude gets, how the
- * reply is read), or lines of text (`isFaint`: drawn as the plugin draws its own grey lines).
- */
-export type Preview = { kind: 'exchange'; level: string } | { kind: 'lines'; lines: readonly { text: string; isFaint?: boolean }[] }
 
 export type Choice = {
   key: string
@@ -22,7 +15,6 @@ export type Choice = {
   about: string
   set: Values
   isNow: boolean
-  preview: Preview
 }
 
 export type Row = {
@@ -31,7 +23,7 @@ export type Row = {
   /** The choice in force, as the row shows it. */
   shown: string
   choices: readonly Choice[]
-  /** Two choices: Enter flips the row in place, with no list to open. */
+  /** Two choices: a press flips the row in place, with no list to open. */
   isSwitch: boolean
 }
 
@@ -93,37 +85,51 @@ export function hasRoomForTable(maxRows: number, listRows: number, isBothShown: 
   return listRows + (isBothShown ? 15 : 16) <= maxRows
 }
 
+/**
+ * Which of a row's `count` choices show on `page`: all where they are nine or fewer, each a digit; else eight
+ * a page, the digit 9 going to the next, and past the last the first again. At a terminal only a bare digit in
+ * an empty prompt box presses a band button: the types promise nothing for a letter.
+ */
+export function pageOf(count: number, page: number): { from: number; to: number; page: number; pages: number } {
+  if (count <= 9) return { from: 0, to: count, page: 0, pages: 1 }
+  const pages = Math.ceil(count / 8)
+  const at = ((page % pages) + pages) % pages
+  return { from: at * 8, to: Math.min(count, at * 8 + 8), page: at, pages }
+}
+
+/**
+ * Whether the preview fits under the list: a gap, its title, four lines of the exchange (one may wrap) and up to
+ * three of the reply. Where it does not, it is left out rather than cut off. `maxRows` 0: the height is not said.
+ */
+export function hasRoomForPreview(maxRows: number, listRows: number): boolean {
+  return maxRows <= 0 || listRows + 10 <= maxRows
+}
+
 export function samplesOf(pair: Pair): { native: Sample; target: Sample } {
   return { native: sampleIn(pair.native), target: sampleIn(pair.target) }
 }
 
-type Draft = { label: string; about?: string; set: Values; preview: Preview }
+type Draft = { label: string; about?: string; set: Values }
 
 /** A row from its choices, `now` the index of the one in force. */
 function rowOf(key: string, name: string, drafts: readonly Draft[], now: number, shown?: (c: Draft) => string): Row {
   const at = Math.max(0, now)
-  const choices = drafts.map((d, i) => ({ key: `${key}-${i}`, label: d.label, about: d.about ?? '', set: d.set, isNow: i === at, preview: d.preview }))
+  const choices = drafts.map((d, i) => ({ key: `${key}-${i}`, label: d.label, about: d.about ?? '', set: d.set, isNow: i === at }))
   const current = drafts[at] as Draft
   return { key, name, shown: shown ? shown(current) : current.label, choices, isSwitch: drafts.length === 2 }
 }
 
-const lines = (...texts: (string | readonly [string])[]): Preview => ({
-  kind: 'lines',
-  lines: texts.map(t => (typeof t === 'string' ? { text: t } : { text: t[0], isFaint: true })),
-})
-
-/** Every setting as a row. `samples`: the sample texts of the pair's two languages. */
-export function settingsRows(options: Options, pair: Pair, samples: { native: Sample; target: Sample }): Row[] {
+/** Every setting as a row. */
+export function settingsRows(options: Options, pair: Pair): Row[] {
   const [n, t] = [pair.native.name, pair.target.name]
-  const { native, target } = samples
   const level = levelOf(options)
 
-  const languageRow = (key: string, field: string, name: string, now: Language, other: Language, about: (l: Language) => string): Row => {
+  const languageRow = (key: string, field: string, name: string, now: Language, other: Language): Row => {
     const offered = LANGUAGES.filter(l => l.code !== other.code)
     return rowOf(
       key,
       name,
-      offered.map(l => ({ label: l.name === l.own ? l.name : `${l.name} · ${l.own}`, set: { [field]: l.name }, preview: lines([about(l)]) })),
+      offered.map(l => ({ label: l.name === l.own ? l.name : `${l.name} · ${l.own}`, set: { [field]: l.name } })),
       offered.findIndex(l => l.code === now.code),
       c => String(c.set[field]),
     )
@@ -137,16 +143,14 @@ export function settingsRows(options: Options, pair: Pair, samples: { native: Sa
     ['3', 'Level 3', `With Claude in ${t} · ${n} beside it`],
     ['4', 'Level 4', `With Claude in ${t} · ${n} on click`],
   ]
-  // What the person typed in the learned language, with a mistake, and as corrected: English has an example.
-  const [wrong, fixed] = pair.target.code === 'en' ? ['I has a question.', 'I have a question.'] : [target.asked, `(${t}, corrected)`]
 
   return [
-    languageRow('native', 'nativeLanguage', 'Your language', pair.native, pair.target, l => `Translations and correction notes are written in ${l.name}.`),
-    languageRow('target', 'targetLanguage', 'You are learning', pair.target, pair.native, l => `The language you read and write more of as the level goes up: ${l.name}.`),
+    languageRow('native', 'nativeLanguage', 'Your language', pair.native, pair.target),
+    languageRow('target', 'targetLanguage', 'You are learning', pair.target, pair.native),
     rowOf(
       'level',
       'Level',
-      levels.map(([value, label, about]) => ({ label, about, set: { readingLevel: value }, preview: { kind: 'exchange', level: value } as const })),
+      levels.map(([value, label, about]) => ({ label, about, set: { readingLevel: value } })),
       levels.findIndex(([value]) => value === level),
       c => (c.label === 'Off' ? 'Off' : `${c.label} · With Claude in ${isWithClaudeInTarget(String(c.set.readingLevel)) ? t : n}`),
     ),
@@ -158,9 +162,8 @@ export function settingsRows(options: Options, pair: Pair, samples: { native: Sa
           label: 'On',
           about: 'A line above the prompt box as you type, and a correction under what you sent',
           set: { typingHelp: true },
-          preview: lines([`${pair.target.tag} ▸ ${target.asked}`], `❯ ${native.asked}`, [`FIX ▸ ${fixed}`], `❯ ${wrong}`),
         },
-        { label: 'Off', about: 'Nothing above the prompt box, and no correction', set: { typingHelp: false }, preview: lines(`❯ ${native.asked}`, ['Nothing is shown as you type, and nothing is corrected.']) },
+        { label: 'Off', about: 'Nothing above the prompt box, and no correction', set: { typingHelp: false } },
       ],
       options.typingHelp === false ? 1 : 0,
     ),
@@ -172,9 +175,8 @@ export function settingsRows(options: Options, pair: Pair, samples: { native: Sa
           label: 'On',
           about: `The ${t} line under what you sent is read aloud`,
           set: { readAloud: true },
-          preview: lines(`❯ ${native.asked}`, [`  ↳ ${target.asked}`], `🔊 "${target.asked}" is read aloud in a ${t} voice.`, ['With edge-tts, the line goes to Microsoft\'s speech service; without it, the system voice reads it. macOS.']),
         },
-        { label: 'Off', about: 'Nothing is read aloud', set: { readAloud: false }, preview: lines(`❯ ${native.asked}`, [`  ↳ ${target.asked}`], ['Nothing is read aloud.']) },
+        { label: 'Off', about: 'Nothing is read aloud', set: { readAloud: false } },
       ],
       options.readAloud === true ? 0 : 1,
     ),
