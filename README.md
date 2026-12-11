@@ -58,9 +58,9 @@ Where the two differ, Claude goes by your own words: with a translation made wro
 
 ## One screen of settings
 
-![/immerse: a list, the arrow keys, and a preview that follows](assets/en-es/settings.gif)
+![/immerse: a row a setting, each with its number, and a preview of the level in force](assets/en-es/settings.gif)
 
-Type `/immerse`. Arrows move, Enter changes, and the preview shows what you will get. 22 languages.
+Type `/immerse`. Press a row's number, or click it, to change it; 0 goes back or closes. The preview under the list shows what your level gives you. 22 languages.
 
 ## Install
 
@@ -76,7 +76,7 @@ From a shell:
 claude plugin install cc-immerse --marketplace kohey127/cc-immerse
 ```
 
-Claude Code in a terminal is needed. Then type `/immerse` and pick your two languages: with nothing set, your language is Japanese and the one you are learning is English.
+Claude Code is needed: in a terminal, in the desktop app's Code tab, in the VS Code extension or in the phone app. Then type `/immerse` and pick your two languages: with nothing set, your language is Japanese and the one you are learning is English.
 
 ## Updating
 
@@ -119,7 +119,7 @@ Translations and corrections run on Claude Haiku through your own Claude Code ac
 **Limits**
 
 - **Read aloud (off unless switched on in `/immerse`)** speaks the line in the language you are learning under each message you send. It uses [edge-tts](https://github.com/rany2/edge-tts) (`pip install edge-tts`), which sends that line to Microsoft's speech service; without it, a system voice of that language reads it. macOS only.
-- **Terminal only.** In tests, the phone and desktop apps showed nothing. The reason is not known yet.
+- **Tried in a terminal and in the Code tab of the desktop app.** The VS Code extension and the phone app get the same screens, but have not been tried yet. Read aloud plays on the computer the session runs on.
 - **In a pair that shares an alphabet, a reply's language cannot be told by its letters.** It is taken to be in the language you and Claude talk in at your level.
 - **Pairs that share an alphabet cost one more wait.** Japanese and English are told apart by their letters, at once. Spanish and English are not, so the small model is asked which language a message is in before it is sent.
 - **A message in a third language is left alone**: sent as typed, with no translation and no correction.

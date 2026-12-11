@@ -58,9 +58,9 @@ What is the build status?            ← 消息（英语）
 
 ## 设置只有一屏
 
-![/immerse：一个列表、方向键，以及随选择变化的预览](assets/zh-en/settings.gif)
+![/immerse：每项设置一行并带编号，以及当前级别的预览](assets/zh-en/settings.gif)
 
-输入 `/immerse`。方向键移动，Enter 修改，预览会显示所选设置的效果。共 22 种语言。
+输入 `/immerse`。按某一行的编号或点击该行即可修改；0 返回或关闭。列表下方的预览显示当前级别的效果。共 22 种语言。
 
 ## 安装
 
@@ -76,7 +76,7 @@ What is the build status?            ← 消息（英语）
 claude plugin install cc-immerse --marketplace kohey127/cc-immerse
 ```
 
-需要在终端中运行的 Claude Code。安装后输入 `/immerse`，选择你的两种语言：不做任何设置时，母语是日语，学习的语言是英语。
+需要 Claude Code：终端、桌面应用的 Code 标签页、VS Code 扩展或手机应用均可。安装后输入 `/immerse`，选择你的两种语言：不做任何设置时，母语是日语，学习的语言是英语。
 
 ## 更新
 
@@ -119,7 +119,7 @@ claude plugin update cc-immerse
 **限制**
 
 - **朗读（仅在 `/immerse` 中开启时）** 会朗读你发送的消息下方那行正在学的语言。它使用 [edge-tts](https://github.com/rany2/edge-tts)（`pip install edge-tts`），该行会发送到 Microsoft 的语音合成服务；没有 edge-tts 时用该语言的系统语音朗读。仅限 macOS。
-- **仅限终端。** 在测试中，手机和桌面应用没有显示任何内容，原因尚不清楚。
+- **已在终端和桌面应用的 Code 标签页中试过。** VS Code 扩展和手机应用会显示同样的画面，但尚未试过。朗读的声音在运行会话的电脑上播放。
 - **两种语言使用相同字母时，无法通过字母判断回复的语言。** 这时会把回复当作你在该等级下与 Claude 交流所用的语言。
 - **两种语言使用相同字母时，会多等待一次。** 中文和英语可以通过文字立刻区分。西班牙语和英语不行，所以发送前会先问小模型这条消息是哪种语言。
 - **用第三种语言写的消息不做处理**：原样发送，不翻译也不修改。
