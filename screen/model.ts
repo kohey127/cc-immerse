@@ -28,6 +28,12 @@ export type Script = {
   pair?: Pair
   /** How long each small call takes, in milliseconds: long enough to see what is drawn while it waits. */
   smallDelayMs?: number
+  /**
+   * A reply written as a model writes it: `size` characters at a time, `everyMs` apart. Left out, a reply
+   * arrives whole at once, which no real reply does; what is drawn and asked while one is being written is
+   * seen only with this.
+   */
+  writing?: { size: number; everyMs: number }
 }
 
 export type Model = {
@@ -71,18 +77,38 @@ function kindOf(system: string, pair: Pair): Kind | null {
   return kinds.find(([, text]) => system.includes(text))?.[0] ?? null
 }
 
-function answer(body: { model?: string; stream?: boolean }, text: string): Response {
+function answer(body: { model?: string; stream?: boolean }, text: string, writing?: { size: number; everyMs: number }): Response {
   const message = { id: 'msg_screen', type: 'message', role: 'assistant', model: body.model ?? 'screen', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } }
   if (!body.stream) return Response.json({ ...message, content: [{ type: 'text', text }], stop_reason: 'end_turn' })
-  const events: [string, unknown][] = [
+  const parts = writing ? (text.match(new RegExp(`[\\s\\S]{1,${writing.size}}`, 'gu')) ?? [text]) : [text]
+  const sse = ([name, data]: [string, unknown]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`
+  const head: [string, unknown][] = [
     ['message_start', { type: 'message_start', message: { ...message, content: [], stop_reason: null } }],
     ['content_block_start', { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } }],
-    ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } }],
+  ]
+  const deltas = parts.map(part => ['content_block_delta', { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: part } }] as [string, unknown])
+  const tail: [string, unknown][] = [
     ['content_block_stop', { type: 'content_block_stop', index: 0 }],
     ['message_delta', { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } }],
     ['message_stop', { type: 'message_stop' }],
   ]
-  return new Response(events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join(''), { headers: { 'content-type': 'text/event-stream' } })
+  const headers = { 'content-type': 'text/event-stream' }
+  if (!writing) return new Response([...head, ...deltas, ...tail].map(sse).join(''), { headers })
+  const encoder = new TextEncoder()
+  return new Response(
+    new ReadableStream({
+      async start(controller) {
+        controller.enqueue(encoder.encode(head.map(sse).join('')))
+        for (const delta of deltas) {
+          await Bun.sleep(writing.everyMs)
+          controller.enqueue(encoder.encode(sse(delta)))
+        }
+        controller.enqueue(encoder.encode(tail.map(sse).join('')))
+        controller.close()
+      },
+    }),
+    { headers },
+  )
 }
 
 export function startModel(script: Script): Model {
@@ -111,7 +137,7 @@ export function startModel(script: Script): Model {
         const reply = script.replies[Math.min(turns.length, script.replies.length - 1)] ?? '[no reply scripted]'
         requests.push(body.messages ?? [])
         turns.push((body.messages ?? []).filter(message => message.role === 'user').map(message => textOf(message.content)).join('\n'))
-        return answer(body, reply)
+        return answer(body, reply, script.writing)
       }
       return answer(body, 'ok')
     },

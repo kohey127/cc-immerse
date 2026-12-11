@@ -277,31 +277,26 @@ for (const words of SETS.filter(w => !onlySet || onlySet === w.name)) {
     cut(`level-${n}.png`, from, done - 2)
   }
 
-  // 4. The settings: one list, the arrows, and a preview that follows.
+  // 4. The settings: a row a setting, each with its number; 3 opens the levels, 3 again picks level 2, and the
+  // preview under the list follows the level now in force.
   if (wants('settings')) {
     const s = await open({ cols: 96, rows: 72, options, record: 'settings', script: learned })
     await pause(600)
     await slowly(s, '/immerse')
     await pause(500)
     await s.press('Enter')
-    await s.waitFor('type to close')
-    await pause(1800)
-    await s.press('Enter')
-    await pause(1600)
+    await s.waitFor('Immerse settings')
     // The list grows upwards with its preview: the picture starts at the highest row its header reaches.
     let from = await s.rowOf('Immerse settings')
     const look = async (ms: number): Promise<void> => {
       await pause(ms)
       from = Math.min(from, await s.rowOf('Immerse settings'))
     }
-    for (let i = 0; i < 3; i++) {
-      await s.press('Up')
-      await look(1500)
-    }
-    await s.press('Down')
-    await look(1300)
-    await s.press('Enter')
-    await look(3000)
+    await look(2200)
+    await s.press('3')
+    await look(2200)
+    await s.press('3')
+    await look(3500)
     const to = await boxEnd(s)
     await s.close()
     cut('settings.gif', from, to)
