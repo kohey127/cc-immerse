@@ -62,6 +62,8 @@ Where the two differ, Claude goes by your own words: with a translation made wro
 
 Type `/immerse`. Press a row's number, or click it, to change it; 0 goes back or closes. The preview under the list shows what your level gives you. 22 languages.
 
+The same by words, for a screen that does not show the form (a terminal session opened from the desktop app or the phone): `/immerse` there asks the settings as questions to click through, and `/immerse list` shows them as text, `/immerse 3` a row's choices, and `/immerse 3 2` picks one.
+
 ## Install
 
 In a Claude Code terminal session:
