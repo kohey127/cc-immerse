@@ -45,11 +45,36 @@ async function written(s: Session, row: RegExp): Promise<void> {
   await Bun.sleep(700)
 }
 
+/**
+ * Presses a key that follows a write, and once more if the screen did not answer it. A write loads the plugin
+ * again, and for a moment after it no key of the form is taken: how long depends on the machine (with other
+ * sessions at work here it failed two runs in six, the released plugin too). A person presses again.
+ */
+async function keyAfterWrite(s: Session, name: string, answered: (rows: string[]) => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await s.press(name)
+    const end = Date.now() + 1500
+    while (Date.now() < end) {
+      if (answered(await list(s))) return
+      await Bun.sleep(100)
+    }
+  }
+}
+
 /** Presses keys one after another, as a person does. */
 async function keys(s: Session, ...names: string[]): Promise<void> {
   for (const name of names) {
-    await s.press(name)
-    await Bun.sleep(450)
+    // Every key of the form changes what the form shows. How long the screen takes to answer depends on the
+    // machine (with other sessions at work, a fixed wait failed two runs in six, the released plugin too), so
+    // the answer is waited for; a key the screen never answered is pressed once more, as a person does.
+    const before = (await list(s)).join('\n')
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await s.press(name)
+      const end = Date.now() + 2500
+      while (Date.now() < end && (await list(s)).join('\n') === before) await Bun.sleep(100)
+      if ((await list(s)).join('\n') !== before) break
+    }
+    await Bun.sleep(300)
   }
 }
 
@@ -132,7 +157,7 @@ test('numbers: 3 shows the levels, 2 picks level 1, 0 closes', async () => {
     await keys(s, '2')
     await written(s, /Level: Level 1 · With Claude in Japanese/)
     expect(rowOf(await list(s), 'Level:')).toContain('Level 1 · With Claude in Japanese')
-    await keys(s, '0')
+    await keyAfterWrite(s, '0', rows => rows.length === 0)
     expect(await list(s)).toEqual([])
     // The numbers were taken by the list, not typed into the prompt box.
     expect(await box(s)).toBe('')
@@ -148,7 +173,7 @@ test('a switch flips where it is, and a language is picked from the list of all 
     await keys(s, '4')
     await written(s, /Help while typing: Off/)
     expect(rowOf(await list(s), 'Help while typing')).toContain('Off')
-    await keys(s, '1')
+    await keyAfterWrite(s, '1', rows => (rows[0] ?? '').includes('› Your language'))
     expect((await list(s))[0]).toContain('Immerse settings › Your language')
     // Eight a page and 9 for the next, all by digits; after the last page, the first again.
     const seen: string[] = []
@@ -238,7 +263,7 @@ test('0 goes back from a row’s choices, and then closes the list', async () =>
     expect((await list(s))[0]).toContain('Immerse settings › Level')
     await keys(s, '0')
     expect((await list(s))[0]).not.toContain('› Level')
-    await keys(s, '0')
+    await keyAfterWrite(s, '0', rows => rows.length === 0)
     expect(await list(s)).toEqual([])
     expect(await box(s)).toBe('')
   } finally {

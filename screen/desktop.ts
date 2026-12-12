@@ -72,6 +72,8 @@ export type Desktop = {
   edit(text: string): Promise<void>
   /** What the composer holds, as the page reads it when asked: a conversion under way is in it, unreported. */
   fill(text: string): void
+  /** The page stops answering a read of its composer, as one that goes off screen with a read still unanswered. */
+  silent(is: boolean): void
   /** The tree drawn for a component, as the page asks for it. */
   render(component: string, instance: string, props: Record<string, unknown>): Promise<Node | null>
   /** The band above the prompt box. */
@@ -132,6 +134,7 @@ export async function openDesktop(opts: Options): Promise<Desktop> {
   const changed = new Map<string, number>()
   let changedAll = 0
   let composer = ''
+  let isSilent = false
   let turnsDone = 0
   const write = (message: unknown) => {
     child.stdin.write(JSON.stringify(message) + '\n')
@@ -158,6 +161,7 @@ export async function openDesktop(opts: Options): Promise<Desktop> {
         // what the composer holds; anything else as a page that does none.
         if (m.type === 'control_request') {
           asked.push(String(m.request?.subtype))
+          if (m.request?.subtype === 'ui_prompt_read' && isSilent) continue
           if (m.request?.subtype === 'ui_prompt_read') write({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id, response: { text: composer, cursor: composer.length } } })
           else write({ type: 'control_response', response: { subtype: 'error', request_id: m.request_id, error: 'not answered' } })
         }
@@ -247,6 +251,9 @@ export async function openDesktop(opts: Options): Promise<Desktop> {
     },
     fill(text) {
       composer = text
+    },
+    silent(is) {
+      isSilent = is
     },
     async edit(text) {
       composer = text
