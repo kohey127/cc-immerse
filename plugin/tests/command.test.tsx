@@ -338,8 +338,7 @@ test('with reading Off, /immerse open says so', { options: { readingLevel: 'Off'
 
 // A screen that looks at a terminal session from elsewhere shows a command's answer and nothing the plugin
 // draws (seen in the app, 2026-12-11). So what is drawn under a sent message, and a reply's translations, can
-// also be had as a command's answer: `/immerse last` and `/immerse shown`. For a message from the bridge the
-// plugin runs them itself once the turn is over (not checked here: the kit does not show a command a plugin runs).
+// also be had as a command's answer: `/immerse last` and `/immerse shown`, typed by the person.
 const U = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
 const SAID = 'もっとかっこいい名前ないかね'
 const SAID_EN = 'Is there a cooler name for this?'
@@ -369,6 +368,27 @@ test('/immerse last, level 1: the English of a message sent as typed, marked as 
 test('/immerse last after an English message: the corrected sentence and the notes', async ($, on) => {
   const immerse = await said($, on, 'I want to testing the correction feature with this sentence', 'I want to test the correction feature with this sentence.\n---\n- want to のあとは動詞の原形')
   expect((await immerse($, 'last')).text).toBe('↳ I want to test the correction feature with this sentence.\n- want to のあとは動詞の原形')
+})
+
+// The plugin ran `/immerse last` itself after a message from the bridge. The engine skips the calling plugin's
+// own hooks, so the command had no answer and every message got an error line under its reply (seen on a real
+// screen, 2026-12-11: "cc-immerse registered /immerse but no answer came back").
+test('regression: after a message from the bridge the plugin runs no command of its own', async ($, on) => {
+  const ran: string[] = []
+  on('command.run', (_: unknown, e: { command: string; args: string; origin: { kind: string } }) => {
+    if (e.origin.kind === 'plugin') ran.push(`${e.command} ${e.args}`)
+    return { text: '' }
+  })
+  const clock = mock.clock(on)
+  mock.store(on, {})
+  on('command.register', () => ({ value: { command: 'immerse' } }))
+  on('model.complete', () => ({ value: { isAnswered: true as const, text: SAID_EN, usage: U } }))
+  on('prompt.submit', (_: unknown, e: { text: string }) => ({ text: e.text }))
+  await startOn($, on, 'terminal')
+  await ($ as any).prompt.submit({ text: SAID, origin: { kind: 'bridge' } })
+  await clock.advance(3000)
+  await clock.settle()
+  expect(ran).toEqual([])
 })
 
 test('/immerse last with nothing kept says so', async ($, on) => {

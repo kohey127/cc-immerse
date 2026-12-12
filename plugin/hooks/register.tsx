@@ -59,8 +59,6 @@ const written = new Map<string, string>()
 /** How long a reply's text must have rested before its last block is taken to be finished. */
 const WRITING_REST_MS = 1000
 
-/** Whether the person's last message came over the bridge: its turn's reply is then also said as text where every block is shown. */
-let isLastFromBridge = false
 
 /** Switches the plugin on for an app's page: attached, listed at the start, or drawing after a reload. */
 async function onPage($: EngineInterface): Promise<void> {
@@ -307,18 +305,6 @@ async function shownText($: EngineInterface): Promise<string | null> {
     }
   }
   return blocks.length === 0 ? null : `${tag} ▸\n${blocks.join('\n\n')}`
-}
-
-/**
- * For a screen that looks at this session from elsewhere and shows none of what is drawn here (a terminal
- * session opened in the desktop app or on the phone): runs one of this plugin's own commands, whose answer is
- * a line of the transcript that such a screen does show. Queued by the engine until the session is idle, so
- * the line comes after the reply. Asked for until what it would say is there, a minute at most.
- */
-async function announce($: EngineInterface, what: 'last' | 'shown', tries = 60): Promise<void> {
-  const text = what === 'last' ? await lastLine($) : await shownText($)
-  if (text !== null) return void $.command.run({ command: 'immerse', args: what }).catch(() => undefined)
-  if (tries > 0) $.clock.after(1000, () => void announce($, what, tries - 1))
 }
 
 /** Starts the translation of every block the latest reply offers. */
@@ -937,18 +923,6 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  // A reply to a message from the bridge, at a level that shows every block's translation with no press: the
-  // translations are also said as a command's answer, since the screen the message came from draws none.
-  on('turn.complete', async ($, e, next) => {
-    const r = await next(e)
-    if (isLastFromBridge && (settings.show === 'side' || settings.show === 'below') && (await isOn($))) {
-      isLastFromBridge = false
-      await translateLatest($)
-      $.clock.after(0, () => void announce($, 'shown'))
-    }
-    return r
-  })
-
   on('command.run', { command: 'immerse' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
     // The form is drawn by this session's own screens. A terminal session looked at from the desktop app or
@@ -965,8 +939,7 @@ export const register: Register = (on, options) => {
     if (arg === 'shown') return { text: (await shownText($)) ?? 'No translation of the latest reply is ready. /immerse open asks for them.', isTextDisplayOnly: true }
     if (arg === 'open' && e.origin.kind === 'bridge' && settings.show !== 'never') {
       await translateLatest($)
-      $.clock.after(0, () => void announce($, 'shown'))
-      return { text: 'Translating the latest reply: it comes as a line here once it is ready.', isTextDisplayOnly: true }
+      return { text: 'Translating the latest reply. /immerse shown says the translations once they are ready.', isTextDisplayOnly: true }
     }
     if (arg === '' || arg === 'list' || /^\d/.test(arg)) {
       const ask = askOf(rows, arg)
@@ -1021,8 +994,6 @@ export const register: Register = (on, options) => {
     if (e.origin && !isPersons(e.origin.kind)) return next(e)
     await $.state.set(LAST, text)
     // From a screen that shows nothing drawn here: the line is also said as a command's answer, once it is there.
-    isLastFromBridge = e.origin?.kind === 'bridge'
-    if (isLastFromBridge) $.clock.after(0, () => void announce($, 'last'))
     // The lines under a row are kept by its text: what an earlier send of the same words kept is no longer so.
     await $.state.set({ ...SENT_AS, id: hash(text.trim()) }, null)
     await $.state.set({ ...SHOWN, id: hash(text.trim()) }, null)
