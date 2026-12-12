@@ -190,6 +190,71 @@ for (const surface of SURFACES) {
   })
 }
 
+// A terminal session looked at from the desktop app or the phone is drawn by that screen alone: the form does
+// not show there (the author's report, 2026-12-11: "Settings are above the prompt", and nothing above it).
+// The same settings are worked by words, with the form's own numbers, and the command's answer shows on
+// every screen.
+test('regression: /immerse from a screen the form cannot be drawn on answers with the settings as text', async ($, on) => {
+  const { immerse } = world(on)
+  await startOn($, on, 'terminal')
+  const answer = await ($ as any).command.run({ command: 'immerse', args: '', origin: { kind: 'bridge' }, presentation: { isFullscreen: true } })
+  expect(answer.text).toContain('3  Level: Level 4 · With Claude in English')
+  expect(answer.text).toContain('/immerse 3')
+  // The terminal's own screen is not given a form nobody there asked for.
+  const ui = await $.ui.mount(bandOn('terminal'))
+  expect((await ui.findAll({ type: 'Button' })).length).toBe(0)
+  await ui.unmount()
+  // Typed at the terminal itself, the answer is as it was, and the form is there.
+  expect((await immerse($, '')).text).toBe('Settings are above the prompt.')
+})
+
+// Seen in the app (2026-12-11, a terminal session opened there): the engine's question dialog shows, with its
+// labels to click. So `/immerse` from the bridge also asks, one question after another until one is dismissed.
+test('regression: /immerse from the bridge asks the settings as questions: a level picked is written, and the first question comes back', async ($, on) => {
+  const { seen } = world(on)
+  const clock = mock.clock(on)
+  const asked: string[][] = []
+  const answers = ['Level: Level 4 · With Claude in English', 'Level 2 — With Claude in Japanese · English beside it']
+  on('tool.call', { tool: 'AskUserQuestion' }, ((_: unknown, e: any) => {
+    const q = e.questions[0]
+    asked.push(q.options.map((o: any) => o.label))
+    const answer = answers.shift()
+    if (answer === undefined) return { deny: 'dismissed' }
+    return { result: { questions: e.questions, answers: { [q.question]: answer } } }
+  }) as any)
+  await startOn($, on, 'terminal')
+  await ($ as any).command.run({ command: 'immerse', args: '', origin: { kind: 'bridge' }, presentation: { isFullscreen: true } })
+  await clock.advance(2000)
+  await clock.settle()
+  expect(asked[0]).toEqual(['Level: Level 4 · With Claude in English', 'Help while typing: On', 'Read aloud: Off', 'Languages: Japanese → English'])
+  expect(asked[1]?.[1]).toBe('Level 2 — With Claude in Japanese · English beside it')
+  expect(seen.set).toEqual([{ key: 'cc-immerse.readingLevel', value: '2' }])
+  // Asked again from the top once the write is done, and left alone once dismissed.
+  expect(asked.length).toBe(3)
+})
+
+for (const surface of SURFACES) {
+  test(`/immerse with a row's number lists its choices, and with a second number picks one (${surface})`, async ($, on) => {
+    const { immerse, seen } = world(on)
+    await startOn($, on, surface)
+    const choices = await immerse($, '3')
+    expect(choices.text).toContain('3  ○ Level 2 — With Claude in Japanese · English beside it')
+    expect(seen.set).toEqual([])
+    const picked = await immerse($, '3 3')
+    expect(seen.set).toEqual([{ key: 'cc-immerse.readingLevel', value: '2' }])
+    expect(picked.text).toBe('Level: Level 2 — With Claude in Japanese · English beside it')
+  })
+
+  test(`/immerse with a switch's number flips it, and /immerse list shows the settings as text (${surface})`, async ($, on) => {
+    const { immerse, seen } = world(on)
+    await startOn($, on, surface)
+    expect((await immerse($, '5')).text).toBe('Read aloud: On')
+    expect(seen.set).toEqual([{ key: 'cc-immerse.readAloud', value: true }])
+    expect((await immerse($, 'list')).text).toContain('1  Your language: Japanese')
+    expect((await immerse($, '9')).text).toContain('Usage')
+  })
+}
+
 test('under the list, a preview of the level in force: what is typed, what Claude gets, how the reply is read', async ($, on) => {
   const { immerse } = world(on)
   await immerse($, '')
@@ -269,4 +334,76 @@ test('/immerse on with nothing remembered brings back level 4, and leaves alone 
 test('with reading Off, /immerse open says so', { options: { readingLevel: 'Off' } }, async ($, on) => {
   const { immerse } = world(on)
   expect(JSON.stringify(await immerse($, 'open'))).toContain('Reading is off')
+})
+
+// A screen that looks at a terminal session from elsewhere shows a command's answer and nothing the plugin
+// draws (seen in the app, 2026-12-11). So what is drawn under a sent message, and a reply's translations, can
+// also be had as a command's answer: `/immerse last` and `/immerse shown`. For a message from the bridge the
+// plugin runs them itself once the turn is over (not checked here: the kit does not show a command a plugin runs).
+const U = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
+const SAID = 'もっとかっこいい名前ないかね'
+const SAID_EN = 'Is there a cooler name for this?'
+
+async function said($: any, on: any, text: string, answer: string) {
+  const { immerse } = world(on)
+  const clock = mock.clock(on)
+  on('model.complete', () => ({ value: { isAnswered: true as const, text: answer, usage: U } }))
+  on('prompt.submit', (_: unknown, e: { text: string }) => ({ text: e.text }))
+  await startOn($, on, 'terminal')
+  await $.prompt.submit({ text, origin: { kind: 'bridge' } })
+  await clock.advance(10)
+  await clock.settle()
+  return immerse
+}
+
+test('/immerse last, level 4: the English that the last message was sent as', async ($, on) => {
+  const immerse = await said($, on, SAID, SAID_EN)
+  expect((await immerse($, 'last')).text).toBe(`↳ ${SAID_EN}`)
+})
+
+test('/immerse last, level 1: the English of a message sent as typed, marked as only shown', { options: { readingLevel: '1' } }, async ($, on) => {
+  const immerse = await said($, on, SAID, SAID_EN)
+  expect((await immerse($, 'last')).text).toBe(`↳ EN ▸ ${SAID_EN}`)
+})
+
+test('/immerse last after an English message: the corrected sentence and the notes', async ($, on) => {
+  const immerse = await said($, on, 'I want to testing the correction feature with this sentence', 'I want to test the correction feature with this sentence.\n---\n- want to のあとは動詞の原形')
+  expect((await immerse($, 'last')).text).toBe('↳ I want to test the correction feature with this sentence.\n- want to のあとは動詞の原形')
+})
+
+test('/immerse last with nothing kept says so', async ($, on) => {
+  const { immerse } = world(on)
+  await startOn($, on, 'terminal')
+  expect((await immerse($, 'last')).text).toContain('Nothing')
+})
+
+test('/immerse shown: the latest reply\'s translations as text, block by block', async ($, on) => {
+  const { immerse } = world(on)
+  const clock = mock.clock(on)
+  on('model.complete', (_: unknown, e: { prompt: string }) => ({ value: { isAnswered: true as const, text: e.prompt.includes('build passed') ? 'ビルドが通りました。' : 'テストが2つまだ遅いです。', usage: U } }))
+  on('turn.start', () => ({ turnId: 't1' }))
+  await startOn($, on, 'terminal')
+  await ($ as any).turn.start({ turnId: 't1' })
+  const ui = await $.ui.mount({ plugin: 'cc-immerse', component: 'AssistantMessage', requestId: 'm1', surface: 'terminal', props: { text: 'The build passed on the main branch.\n\nTwo tests are still slow.', isFirstOfReply: true }, viewport: { columns: 100, rows: 40 } })
+  await clock.advance(10)
+  await immerse($, 'open')
+  await clock.advance(100)
+  await clock.settle()
+  expect((await immerse($, 'shown')).text).toBe('JA ▸\nビルドが通りました。\n\nテストが2つまだ遅いです。')
+  await ui.unmount()
+})
+
+// Seen in the author's desktop session (2026-12-11): the plugin had loaded again while the session was off
+// screen, and `/immerse` typed next was no command: it went to Claude as words. The command was made known
+// only once a screen had attached. It is made known as the session starts, screen or none.
+test('regression: /immerse is a command from the start of a session no screen has attached to yet', async ($, on) => {
+  const registered: string[] = []
+  on('session.start', (_: unknown, e: { cwd: string }) => ({ cwd: e.cwd }))
+  on('session.surfaces', () => ({ value: [] as const }))
+  on('command.register', (_: unknown, e: { name: string }) => {
+    registered.push(e.name)
+    return { value: { command: e.name } }
+  })
+  await ($ as any).session.start({ cwd: '/', surface: null, isInteractive: false })
+  expect(registered).toEqual(['immerse'])
 })

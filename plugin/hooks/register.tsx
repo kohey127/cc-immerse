@@ -3,8 +3,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import type { Draft, Tr } from '../types'
 import { againFixSystem, againSystem, asText, fixSystem, isFixMalformed, isMistranslated, judgeSystem, pairOf, readFix, readJudgement, replyNote, spokenText, systemVoiceOf, tableSystem, voiceOf, toTargetSystem, translateSystem } from './lang'
 import type { Pair } from './lang'
-import { hasRoomForPreview, hasRoomForTable, pageOf, samplesOf, settingsRows } from './menu'
-import type { Row, Values } from './menu'
+import { askOf, choicesText, hasRoomForPreview, hasRoomForTable, listText, pageOf, questionOf, samplesOf, settingsRows, stepOf } from './menu'
+import type { Row, Step, Values } from './menu'
 import { isWithClaudeInTarget, levelOf, readSettings } from './settings'
 import type { Settings } from './settings'
 import { asideOf, fixKey, hash, isMostlyOther, isQuote, isTable, languageOf, linesOf, piecesOf, split, tableLines, tablesBeside, widthOf, wrap, wrappedTableLines } from './text'
@@ -15,6 +15,8 @@ const TR = { plugin: 'cc-immerse', key: 'tr' } as const
 const SENT = { plugin: 'cc-immerse', key: 'sent' } as const
 const SHOWN = { plugin: 'cc-immerse', key: 'shown' } as const
 const SENT_AS = { plugin: 'cc-immerse', key: 'sentAs' } as const
+const ASKING = { plugin: 'cc-immerse', key: 'asking' } as const
+const LAST = { plugin: 'cc-immerse', key: 'last' } as const
 const DRAFT = { plugin: 'cc-immerse', key: 'draft' } as const
 const LATEST = { plugin: 'cc-immerse', key: 'latest' } as const
 const MENU = { plugin: 'cc-immerse', key: 'menu' } as const
@@ -56,6 +58,9 @@ let sends = 0
 const written = new Map<string, string>()
 /** How long a reply's text must have rested before its last block is taken to be finished. */
 const WRITING_REST_MS = 1000
+
+/** Whether the person's last message came over the bridge: its turn's reply is then also said as text where every block is shown. */
+let isLastFromBridge = false
 
 /** Switches the plugin on for an app's page: attached, listed at the start, or drawing after a reload. */
 async function onPage($: EngineInterface): Promise<void> {
@@ -236,6 +241,90 @@ async function switchOn($: EngineInterface): Promise<void> {
     if (back !== now) values[field] = back
   }
   await apply($, values)
+}
+
+/**
+ * The settings as questions, one after another until one is dismissed or answered with nothing it knows:
+ * for a screen that shows the engine's question dialog and nothing this plugin draws. What is to be asked
+ * next is kept in the session's state, since a setting written loads the module again and this loop with it;
+ * the load that follows takes it up (`begin`). Whoever takes it clears it first, so it is asked once.
+ */
+async function askSettings($: EngineInterface): Promise<void> {
+  let view: string | null = (await $.state.get(ASKING)).value ?? null
+  // Nothing owed, nothing written: a write at every load redrew the screen just as a key was pressed.
+  if (view === null) return
+  await $.state.set(ASKING, null)
+  while (view !== null) {
+    const rows = settingsRows(stored, pair)
+    const asked = questionOf(rows, view)
+    const answer = await $.ui.ask(asked.question, { options: asked.options, header: asked.header }).catch(() => null)
+    const step: Step = answer === null ? null : stepOf(rows, view, answer)
+    if (step === null) return
+    if ('view' in step) {
+      view = step.view
+      continue
+    }
+    // Back to the first question, with what was set now on its labels. A write that changes something loads
+    // the module again: the timer below ends with this load, and the next load asks. One that changes nothing
+    // loads nothing, and the timer asks.
+    await $.state.set(ASKING, 'main')
+    $.clock.after(500, () => void askSettings($))
+    await apply($, step.set)
+    return
+  }
+}
+
+/** What is drawn under the person's last message, as text; null when nothing was kept for it (yet). */
+async function lastLine($: EngineInterface): Promise<string | null> {
+  const text = (await $.state.get(LAST)).value ?? null
+  if (text === null) return null
+  const id = hash(text.trim())
+  const sentAs = (await $.state.get({ ...SENT_AS, id })).value
+  if (sentAs) return `↳ ${sentAs}`
+  const shown = (await $.state.get({ ...SHOWN, id })).value
+  if (shown) return `↳ ${pair.target.tag} ▸ ${shown}`
+  const fix = (await $.state.get({ ...TR, id: fixId(text) })).value
+  if (fix?.status !== 'done') return null
+  const head = fixHead(fix.text)
+  if (head === null) return null
+  const read = readFix(fix.text)
+  return [`↳ ${head}`, ...(read.kind === 'fixed' ? read.notes.map(note => `- ${note}`) : [])].join('\n')
+}
+
+/** The latest reply's translations as text, block by block; null while any is still to come or none is offered. */
+async function shownText($: EngineInterface): Promise<string | null> {
+  const latest = (await $.state.get(LATEST)).value ?? []
+  const blocks: string[] = []
+  let tag = ''
+  for (const message of latest) {
+    for (const c of split(message.text, pair, spoken)) {
+      for (const u of offers(c)) {
+        const tr = (await $.state.get({ ...TR, id: trId(u.text, u.isToNative) })).value
+        if (tr?.status !== 'done') return null
+        blocks.push(tr.text)
+        tag = (u.isToNative ? pair.native : pair.target).tag
+      }
+    }
+  }
+  return blocks.length === 0 ? null : `${tag} ▸\n${blocks.join('\n\n')}`
+}
+
+/**
+ * For a screen that looks at this session from elsewhere and shows none of what is drawn here (a terminal
+ * session opened in the desktop app or on the phone): runs one of this plugin's own commands, whose answer is
+ * a line of the transcript that such a screen does show. Queued by the engine until the session is idle, so
+ * the line comes after the reply. Asked for until what it would say is there, a minute at most.
+ */
+async function announce($: EngineInterface, what: 'last' | 'shown', tries = 60): Promise<void> {
+  const text = what === 'last' ? await lastLine($) : await shownText($)
+  if (text !== null) return void $.command.run({ command: 'immerse', args: what }).catch(() => undefined)
+  if (tries > 0) $.clock.after(1000, () => void announce($, what, tries - 1))
+}
+
+/** Starts the translation of every block the latest reply offers. */
+async function translateLatest($: EngineInterface): Promise<void> {
+  const latest = (await $.state.get(LATEST)).value ?? []
+  for (const message of latest) for (const c of split(message.text, pair, spoken)) for (const u of offers(c)) $.clock.after(0, () => void translate($, u.text, trId(u.text, u.isToNative), undefined, u.isToNative))
 }
 
 /** Takes the form away. */
@@ -738,6 +827,40 @@ async function watchBox($: EngineInterface): Promise<void> {
   await noteDraft($, text)
 }
 
+/**
+ * Changes the roster of pages on screen, one change at a time. Each change reads the roster and writes it: two
+ * screens attaching close together each read it before the other had written, and one of them was lost (seen
+ * with the app's engine, 2026-12-11: the page still on screen was taken to have left, and its box went unread).
+ */
+let rosterWork: Promise<unknown> = Promise.resolve()
+function roster($: EngineInterface, change: (pages: readonly string[]) => readonly string[]): Promise<readonly string[]> {
+  const done = rosterWork.then(async () => {
+    const before = (await $.state.get(PAGES)).value ?? []
+    const after = change(before)
+    if (after !== before) await $.state.set(PAGES, [...after])
+    return after
+  })
+  rosterWork = done.catch(() => undefined)
+  return done
+}
+
+/** Whether `/immerse` has been made known in this load. */
+let isKnown = false
+/**
+ * Makes `/immerse` a command: as the session starts, screen or none. It was made known only once a screen had
+ * attached, and a load while the session was off screen left `/immerse` no command: typed next, it went to
+ * Claude as words (seen in the author's desktop session, 2026-12-11).
+ */
+async function makeKnown($: EngineInterface): Promise<void> {
+  if (isKnown) return
+  isKnown = true
+  await $.command.register({
+    name: 'immerse',
+    description: 'Show the settings above the prompt. /immerse list: the settings as text; /immerse 3: a row’s choices; /immerse 3 2: pick one. /immerse on, off: all help at once. /immerse open, close: the latest reply’s translations',
+    argumentHint: '[list|<row> [<choice>]|on|off|open|close]',
+  })
+}
+
 /** What the plugin sets going once someone is there to see it: at the start of a terminal session, or as an app's screen attaches. */
 async function begin($: EngineInterface): Promise<void> {
   if (isBegun) return
@@ -746,13 +869,11 @@ async function begin($: EngineInterface): Promise<void> {
   // have been sent since. It is held against the box as it is now: a draft still there keeps it. Read after
   // this hook answers: a screen attaching answers nothing until its attach is done.
   $.clock.after(0, () => void reconcileDraft($))
+  // Questions a setting's write cut short: the load that write caused goes on with them.
+  $.clock.after(0, () => void askSettings($))
   $.clock.every(250, () => void previewTick($))
   if (!isAtTerminal) $.clock.every(300, () => void watchBox($))
-  await $.command.register({
-    name: 'immerse',
-    description: 'Show the settings above the prompt. /immerse on, /immerse off: all help at once. /immerse open, /immerse close: the latest reply’s translations',
-    argumentHint: '[on|off|open|close]',
-  })
+  await makeKnown($)
 }
 
 export const register: Register = (on, options) => {
@@ -772,6 +893,11 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     // A setting written in an app's session loads the module again after the app's screen has attached.
     isAtTerminal = e.isInteractive
+    // Never the start's failure: a session where a command cannot be made known starts all the same.
+    // Not waited for: the start goes on as it did, and a screen attaching meanwhile finds it as before.
+    void makeKnown($).catch(() => {
+      isKnown = false
+    })
     if (e.isInteractive) {
       isActive = true
       await begin($)
@@ -789,8 +915,7 @@ export const register: Register = (on, options) => {
     // attaches each time the session comes on screen, so it gets no word of it.
     if (e.surface !== 'terminal') {
       await onPage($)
-      const pages = (await $.state.get(PAGES)).value ?? []
-      if (!pages.includes(e.clientId)) await $.state.set(PAGES, [...pages, e.clientId])
+      await roster($, pages => (pages.includes(e.clientId) ? pages : [...pages, e.clientId]))
     }
     return next(e)
   })
@@ -798,8 +923,7 @@ export const register: Register = (on, options) => {
   on('session.detach', async ($, e, next) => {
     if (e.surface !== 'terminal') {
       // Kept in the session's state: a setting written reloads the module, and a page on screen does not attach again.
-      const pages = ((await $.state.get(PAGES)).value ?? []).filter(id => id !== e.clientId)
-      await $.state.set(PAGES, pages)
+      const pages = await roster($, all => all.filter(id => id !== e.clientId))
       isPageOn = pages.length > 0
     }
     return next(e)
@@ -813,11 +937,50 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // A reply to a message from the bridge, at a level that shows every block's translation with no press: the
+  // translations are also said as a command's answer, since the screen the message came from draws none.
+  on('turn.complete', async ($, e, next) => {
+    const r = await next(e)
+    if (isLastFromBridge && (settings.show === 'side' || settings.show === 'below') && (await isOn($))) {
+      isLastFromBridge = false
+      await translateLatest($)
+      $.clock.after(0, () => void announce($, 'shown'))
+    }
+    return r
+  })
+
   on('command.run', { command: 'immerse' }, async ($, e) => {
     const arg = e.args.trim().toLowerCase()
-    if (arg === '') {
+    // The form is drawn by this session's own screens. A terminal session looked at from the desktop app or
+    // the phone is drawn by that screen alone (the app asks nothing of a session it did not start), so a
+    // command from there (`bridge`) is answered with the settings as text, and the same numbers work them.
+    const rows = settingsRows(stored, pair)
+    const usage = 'Usage: /immerse shows the settings; /immerse list shows them as text, /immerse 3 a row\'s choices, /immerse 3 2 picks one. /immerse on, off: all help at once. /immerse open, close: the latest reply’s translations; /immerse last, shown: the line under your last message, and those translations, as text.'
+    if (arg === '' && e.origin.kind !== 'bridge') {
       await showMenu($, 'main')
       return { text: 'Settings are above the prompt.', isTextDisplayOnly: true }
+    }
+    // What is drawn at this session's own screens, as text: for a screen that shows a command's answer alone.
+    if (arg === 'last') return { text: (await lastLine($)) ?? 'Nothing is kept for your last message.', isTextDisplayOnly: true }
+    if (arg === 'shown') return { text: (await shownText($)) ?? 'No translation of the latest reply is ready. /immerse open asks for them.', isTextDisplayOnly: true }
+    if (arg === 'open' && e.origin.kind === 'bridge' && settings.show !== 'never') {
+      await translateLatest($)
+      $.clock.after(0, () => void announce($, 'shown'))
+      return { text: 'Translating the latest reply: it comes as a line here once it is ready.', isTextDisplayOnly: true }
+    }
+    if (arg === '' || arg === 'list' || /^\d/.test(arg)) {
+      const ask = askOf(rows, arg)
+      // From the bridge with nothing after it: the settings as text, and as questions to click through. The
+      // engine's question dialog is shown on a screen that looks at a terminal session (seen in the app).
+      if (arg === '') {
+        await $.state.set(ASKING, 'main')
+        $.clock.after(0, () => void askSettings($))
+      }
+      if (ask.kind === 'list') return { text: listText(rows), isTextDisplayOnly: true }
+      if (ask.kind === 'choices') return { text: choicesText(ask.row, ask.number), isTextDisplayOnly: true }
+      if (ask.kind === 'unknown') return { text: usage, isTextDisplayOnly: true }
+      await apply($, ask.choice.set)
+      return { text: `${ask.row.name}: ${ask.choice.label}${ask.choice.about === '' || ask.row.isSwitch ? '' : ` — ${ask.choice.about}`}`, isTextDisplayOnly: true }
     }
     // The shortcuts write what the form writes: there is one place a setting is kept.
     if (arg === 'on' || arg === 'off') {
@@ -829,7 +992,7 @@ export const register: Register = (on, options) => {
       return { text: 'Immerse is on. /immerse shows the settings.', isTextDisplayOnly: true }
     }
     if (arg === 'open' && settings.show === 'never') return { text: 'Reading is off (the level is Off), so there is nothing to open. /immerse on brings it back.', isTextDisplayOnly: true }
-    if (arg !== 'open' && arg !== 'close') return { text: 'Usage: /immerse shows the settings. /immerse on, off: all help at once. /immerse open, close: the latest reply’s translations.', isTextDisplayOnly: true }
+    if (arg !== 'open' && arg !== 'close') return { text: usage, isTextDisplayOnly: true }
     // `close` closes everything on screen (no model call); `open` covers the latest reply alone.
     const isOff = arg === 'close'
     // The latest reply is in the module since its turn began, or in the session's state from before a reload.
@@ -856,6 +1019,10 @@ export const register: Register = (on, options) => {
     // background task's notification, another session's message or a scheduled prompt also arrives here,
     // and was once taken for a message in the native language, sent in English and read aloud at length.
     if (e.origin && !isPersons(e.origin.kind)) return next(e)
+    await $.state.set(LAST, text)
+    // From a screen that shows nothing drawn here: the line is also said as a command's answer, once it is there.
+    isLastFromBridge = e.origin?.kind === 'bridge'
+    if (isLastFromBridge) $.clock.after(0, () => void announce($, 'last'))
     // The lines under a row are kept by its text: what an earlier send of the same words kept is no longer so.
     await $.state.set({ ...SENT_AS, id: hash(text.trim()) }, null)
     await $.state.set({ ...SHOWN, id: hash(text.trim()) }, null)
@@ -915,6 +1082,10 @@ export const register: Register = (on, options) => {
     await $.state.set({ ...SENT, id: hash(prepared.target) }, text)
     // An app's page had the message as typed before the engine wrote it back as it went: its row may hold either.
     await $.state.set({ ...SENT_AS, id: hash(text.trim()) }, prepared.target)
+    // Messages typed while Claude was working go as one, a blank line between them, and the page keeps a row
+    // for each (seen in the app): the line goes under the last of them.
+    const last = text.trim().split(/\n\s*\n/).at(-1)?.trim() ?? ''
+    if (!isAtTerminal && last !== '' && last !== text.trim()) await $.state.set({ ...SENT_AS, id: hash(last) }, prepared.target)
     speak($, prepared.target)
     // The person's own words go with the message, beside it and not shown: Claude reads the learned-language
     // version as the message and answers in that language, and has the original for what a translation loses.

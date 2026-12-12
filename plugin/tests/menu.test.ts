@@ -4,7 +4,7 @@
 import { expect, test } from 'claude-code/testing'
 
 import { LANGUAGES, pairOf } from '../hooks/lang'
-import { hasRoomForPreview, hasRoomForTable, pageOf, sampleIn, samplesOf, settingsRows } from '../hooks/menu'
+import { askOf, choicesText, questionOf, stepOf, hasRoomForPreview, hasRoomForTable, listText, pageOf, sampleIn, samplesOf, settingsRows } from '../hooks/menu'
 import type { Row } from '../hooks/menu'
 
 const JA_EN = pairOf('Japanese', 'English')
@@ -142,4 +142,86 @@ test('the preview is left out where the band has no rows for it under the list, 
   expect(hasRoomForPreview(16, 6)).toBe(true)
   expect(hasRoomForPreview(15, 6)).toBe(false)
   expect(hasRoomForPreview(0, 6)).toBe(true)
+})
+
+// The same settings by words, for a screen the form cannot be drawn on (a terminal session looked at from the
+// desktop app or the phone: seen by the author, 2026-12-11). The numbers are the form's own.
+test('the settings as text: a line a row, with the number the form gives it', async () => {
+  expect(listText(rows()).split('\n').slice(0, 5)).toEqual(['1  Your language: Japanese', '2  You are learning: English', '3  Level: Level 4 · With Claude in English', '4  Help while typing: On', '5  Read aloud: Off'])
+  expect(listText(rows())).toContain('/immerse 3')
+})
+
+test('a row\'s choices as text: each with its number, the one in force marked', async () => {
+  const text = choicesText(row(rows(), 'level'), 3)
+  expect(text.split('\n').slice(0, 6)).toEqual(['Level', '1  ○ Off — Nothing is done to replies', '2  ○ Level 1 — With Claude in Japanese · English on click', '3  ○ Level 2 — With Claude in Japanese · English beside it', '4  ○ Level 3 — With Claude in English · Japanese beside it', '5  ● Level 4 — With Claude in English · Japanese on click'])
+  expect(text).toContain('/immerse 3 2')
+})
+
+test('numbers after /immerse ask what the same presses on the form ask', async () => {
+  const list = rows()
+  expect(askOf(list, '').kind).toBe('list')
+  expect(askOf(list, 'list').kind).toBe('list')
+  const level = askOf(list, '3')
+  expect(level.kind === 'choices' && level.row.key).toBe('level')
+  const two = askOf(list, '3 3')
+  expect(two.kind === 'set' && two.choice.set).toEqual({ readingLevel: '2' })
+  // A switch flips with its number alone, as a press on its row does.
+  const aloud = askOf(list, '5')
+  expect(aloud.kind === 'set' && aloud.choice.set).toEqual({ readAloud: true })
+  for (const bad of ['9', '3 9', '0', '3 0', 'x', '3 x']) expect(askOf(list, bad).kind).toBe('unknown')
+})
+
+// The same settings as questions, for a screen that shows the engine's question dialog and nothing the plugin
+// draws (a terminal session opened in the desktop app: seen there, 2026-12-11). A question holds four labels
+// at most, so the two languages share one; a pick leads to another question, or to what is written.
+test('the first question offers the level, the two switches and the languages, each with what is set now', async () => {
+  expect(questionOf(rows(), 'main').options).toEqual(['Level: Level 4 · With Claude in English', 'Help while typing: On', 'Read aloud: Off', 'Languages: Japanese → English'])
+})
+
+test('a switch picked flips; the level and the languages lead to a question of their own', async () => {
+  const list = rows()
+  const q = questionOf(list, 'main')
+  expect(stepOf(list, 'main', q.options[1]!)).toEqual({ set: { typingHelp: false } })
+  expect(stepOf(list, 'main', q.options[2]!)).toEqual({ set: { readAloud: true } })
+  expect(stepOf(list, 'main', q.options[0]!)).toEqual({ view: 'level' })
+  expect(stepOf(list, 'main', q.options[3]!)).toEqual({ view: 'languages' })
+  expect(stepOf(list, 'main', 'something typed')).toBeNull()
+})
+
+test('every level is reached by a click: three a page, Off on the second, nothing to type', async () => {
+  const list = rows()
+  const first = questionOf(list, 'level')
+  expect(first.options).toEqual(['Level 1 — With Claude in Japanese · English on click', 'Level 2 — With Claude in Japanese · English beside it', 'Level 3 — With Claude in English · Japanese beside it', 'More ›'])
+  expect(first.question).not.toContain('Something else')
+  expect(stepOf(list, 'level', first.options[1]!)).toEqual({ set: { readingLevel: '2' } })
+  expect(stepOf(list, 'level', 'More ›')).toEqual({ view: 'level:1' })
+  const second = questionOf(list, 'level:1')
+  expect(second.options).toEqual(['Off — Nothing is done to replies', '‹ Back to the settings'])
+  expect(stepOf(list, 'level:1', second.options[0]!)).toEqual({ set: { readingLevel: 'Off' } })
+  expect(stepOf(list, 'level:1', '‹ Back to the settings')).toEqual({ view: 'main' })
+})
+
+test('every language is reached by a click, three a page; a name typed is taken too', async () => {
+  const list = rows()
+  const which = questionOf(list, 'languages')
+  expect(which.options).toEqual(['Your language: Japanese', 'You are learning: English', '‹ Back to the settings'])
+  expect(stepOf(list, 'languages', which.options[1]!)).toEqual({ view: 'target' })
+  const seen = new Set<string>()
+  let view = 'target'
+  for (let guard = 0; guard < 20; guard++) {
+    const q = questionOf(list, view)
+    expect(q.options.length).toBeGreaterThanOrEqual(2)
+    expect(q.options.length).toBeLessThanOrEqual(4)
+    for (const label of q.options.slice(0, -1)) {
+      const step = stepOf(list, view, label)
+      seen.add(String(step && 'set' in step ? step.set.targetLanguage : ''))
+    }
+    const turn = stepOf(list, view, q.options.at(-1)!)
+    if (!turn || !('view' in turn) || turn.view === 'main') break
+    view = turn.view
+  }
+  // Every language but the two in force: the one learned now, and the person's own.
+  expect(seen.size).toBe(LANGUAGES.length - 2)
+  expect(stepOf(list, 'target', 'Deutsch')).toEqual({ set: { targetLanguage: 'German' } })
+  expect(stepOf(list, 'target', 'Klingon')).toBeNull()
 })

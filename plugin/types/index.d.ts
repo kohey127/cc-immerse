@@ -25,6 +25,10 @@ declare module 'claude-code' {
       shown: StateFamily<string | null>
       /** The live preview above the prompt box; null when the draft needs none. */
       draft: Draft | null
+      /** The settings question to ask next (`main`, `level`, …) on a screen that shows the engine's dialog alone; null when none is owed. Kept here since a setting's write loads the module again. */
+      asking: string | null
+      /** What the person last sent, as typed: `/immerse last` says what is drawn under it. */
+      last: string | null
       /** The latest reply, for `/immerse open`: each message of it with its text. Kept here, not in the module, because a setting written loads the module again. */
       latest: { id: string; text: string }[]
       /** The settings form above the prompt, while `/immerse` has it open: which list shows (`main`, or a row's key) and which page of a row's choices. Null when closed. Kept here because a setting written loads the module again. */

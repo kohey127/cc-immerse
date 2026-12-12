@@ -182,3 +182,107 @@ export function settingsRows(options: Options, pair: Pair): Row[] {
     ),
   ]
 }
+
+/** What numbers after `/immerse` ask for: the list, a row's choices, or a choice to write. */
+export type Ask = { kind: 'list' } | { kind: 'choices'; row: Row; number: number } | { kind: 'set'; row: Row; choice: Choice } | { kind: 'unknown' }
+
+/**
+ * The form by words, for a screen it cannot be drawn on: `3` is the third row as a press on it is (its choices,
+ * or the other side of a switch), `3 2` its second choice. The numbers are the form's own.
+ */
+export function askOf(rows: readonly Row[], args: string): Ask {
+  const words = args.trim().toLowerCase().split(/\s+/).filter(word => word !== '')
+  if (words.length === 0 || (words.length === 1 && words[0] === 'list')) return { kind: 'list' }
+  if (words.length > 2 || !words.every(word => /^\d+$/.test(word))) return { kind: 'unknown' }
+  const number = Number(words[0])
+  const row = rows[number - 1]
+  if (!row) return { kind: 'unknown' }
+  if (words.length === 1) {
+    const other = row.isSwitch ? row.choices.find(c => !c.isNow) : undefined
+    return other ? { kind: 'set', row, choice: other } : { kind: 'choices', row, number }
+  }
+  const choice = row.choices[Number(words[1]) - 1]
+  return choice ? { kind: 'set', row, choice } : { kind: 'unknown' }
+}
+
+/** The settings as text: a line a row, with its number. */
+export function listText(rows: readonly Row[]): string {
+  const lines = rows.map((row, i) => `${i + 1}  ${row.name}: ${row.shown}`)
+  const example = rows.findLastIndex(row => !row.isSwitch) + 1
+  return [...lines, `/immerse ${example} shows that row's choices; a row that is On or Off flips with its number alone.`].join('\n')
+}
+
+/** A row's choices as text: each with its number, the one in force marked as the form marks it. */
+export function choicesText(row: Row, number: number): string {
+  const lines = row.choices.map((c, i) => `${i + 1}  ${c.isNow ? '●' : '○'} ${c.label}${c.about === '' ? '' : ` — ${c.about}`}`)
+  const pick = row.choices[1]?.isNow ? 1 : 2
+  return [row.name, ...lines, `/immerse ${number} ${pick} picks the one with that number.`].join('\n')
+}
+
+/** One question of the engine's dialog: two to four labels, and a chip beside it. */
+export type Question = { question: string; header: string; options: string[] }
+/** What an answer leads to: another question, a setting to write, or nothing (an answer that names none). */
+export type Step = { view: string } | { set: Values } | null
+
+const rowBy = (rows: readonly Row[], key: string): Row | undefined => rows.find(row => row.key === key)
+const labelOf = (c: Choice): string => (c.about === '' ? c.label : `${c.label} — ${c.about}`)
+const MORE = 'More ›'
+const BACK = '‹ Back to the settings'
+
+/** A row's choices as the dialog offers them: those not in force, Off after the rest. */
+const offered = (row: Row): Choice[] => {
+  const others = row.choices.filter(c => !c.isNow)
+  return [...others.filter(c => c.label !== 'Off'), ...others.filter(c => c.label === 'Off')]
+}
+
+/** One page of a row's choices: three of them, and a fourth label to go on or back. Every choice is reached by a click. */
+function pageLabels(row: Row, page: number): { choices: Choice[]; turn: string } {
+  const all = offered(row)
+  const pages = Math.max(1, Math.ceil(all.length / 3))
+  const at = Math.min(Math.max(0, page), pages - 1)
+  return { choices: all.slice(at * 3, at * 3 + 3), turn: at < pages - 1 ? MORE : BACK }
+}
+
+/**
+ * The settings as questions, for a screen that shows the engine's own question dialog and nothing the plugin
+ * draws. `view` is `main`, `languages`, or a row's key with its page after a colon (`level`, `target:2`). A
+ * dialog holds four labels: the two languages share one, and a row's choices come three a page. The dialog's
+ * own line for typing something else is the engine's and cannot be taken away; nothing here needs it.
+ */
+export function questionOf(rows: readonly Row[], view: string): Question {
+  const [native, target, level, typing, aloud] = ['native', 'target', 'level', 'typingHelp', 'readAloud'].map(key => rowBy(rows, key))
+  const [key = '', page = '0'] = view.split(':')
+  if (key === 'languages') return { header: 'Languages', question: 'Which language do you want to change?', options: [`${native?.name}: ${native?.shown}`, `${target?.name}: ${target?.shown}`, BACK] }
+  const picked = key === 'main' ? undefined : rowBy(rows, key)
+  if (picked) {
+    const { choices, turn } = pageLabels(picked, Number(page))
+    return { header: picked.name.slice(0, 12), question: `${picked.name}: now ${picked.shown}. Change it to which?`, options: [...choices.map(labelOf), turn] }
+  }
+  return {
+    header: 'Immerse',
+    question: 'Immerse settings: which one do you want to change?',
+    options: [`${level?.name}: ${level?.shown}`, `${typing?.name}: ${typing?.shown}`, `${aloud?.name}: ${aloud?.shown}`, `Languages: ${native?.shown} → ${target?.shown}`],
+  }
+}
+
+/** What the answer to `questionOf(rows, view)` leads to. An answer typed in place of a label is read by a choice's name. */
+export function stepOf(rows: readonly Row[], view: string, answer: string): Step {
+  const typed = answer.trim().toLowerCase()
+  const at = questionOf(rows, view).options.indexOf(answer)
+  const [key = '', page = '0'] = view.split(':')
+  if (key === 'main') {
+    if (at === 0) return { view: 'level' }
+    if (at === 3) return { view: 'languages' }
+    const flipped = at === 1 ? rowBy(rows, 'typingHelp') : at === 2 ? rowBy(rows, 'readAloud') : undefined
+    const other = flipped?.choices.find(c => !c.isNow)
+    return other ? { set: other.set } : null
+  }
+  if (answer === BACK) return { view: 'main' }
+  if (key === 'languages') return at === 0 ? { view: 'native' } : at === 1 ? { view: 'target' } : null
+  const row = rowBy(rows, key)
+  if (!row) return null
+  if (answer === MORE) return { view: `${key}:${Number(page) + 1}` }
+  const named = (c: Choice) => [labelOf(c), c.label, ...c.label.split(' · ')].some(name => name.trim().toLowerCase() === typed)
+  const choice = row.choices.find(c => labelOf(c) === answer || c.label === answer) ?? row.choices.find(named)
+  return choice ? { set: choice.set } : null
+}

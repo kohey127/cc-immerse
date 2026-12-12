@@ -461,6 +461,20 @@ test('in the desktop app, level 4: a row that still holds the message as typed h
   await ui.unmount()
 })
 
+// Seen in the real app (2026-12-11): two messages typed while Claude was working went as one, a blank line
+// between them, and the page kept a row for each as typed. Neither row's text was the message's, so neither
+// had a line. The English that was sent goes under the last of them.
+test('regression: in the desktop app, level 4: two messages that went as one have the English that was sent under the last row', async ($, on) => {
+  const second = 'もっと短くしてほしい'
+  await sendNoted($, on, `${JAPANESE}\n\n${second}`, 'Is there a cooler name for this? I want it shorter.')
+  const last = await $.ui.mount(pageRow(second))
+  expect((await last.find({ type: 'Text', text: /cooler name/ }))?.text).toBe('Is there a cooler name for this? I want it shorter.')
+  await last.unmount()
+  const first = await $.ui.mount({ ...pageRow(JAPANESE), requestId: 'u0' })
+  expect(await first.find({ type: 'Text', text: /↳/ })).toBeUndefined()
+  await first.unmount()
+})
+
 test('regression: in the desktop app, level 1: a message sent as typed has its English under it', { options: { readingLevel: '1' } }, async ($, on) => {
   await sendNoted($, on, JAPANESE, 'Is there a cooler name for this?')
   const ui = await $.ui.mount(pageRow(JAPANESE))
