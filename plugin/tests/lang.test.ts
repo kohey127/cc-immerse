@@ -188,7 +188,11 @@ test('regression: an answer that is commentary, or whose notes are not in the na
   // As asked for.
   expect(isFixMalformed("Cafes are also fine if there isn't a suitable option.\n---\n- ok より fine が自然\n- one が何を指すか曖昧なので option に", typed, pair)).toBe(false)
   expect(isFixMalformed('OK', typed, pair)).toBe(false)
+  expect(isFixMalformed('OK\n---', typed, pair)).toBe(false)
   expect(isFixMalformed('SKIP', typed, pair)).toBe(false)
+  // "Nothing to correct" with notes on what should change: the real small model wrote this for a sentence
+  // with a mistake in it (2026-12-11), and the line said the English was perfect.
+  expect(isFixMalformed('OK\n---\n- want to の後は動詞の原形なので test にします', typed, pair)).toBe(true)
   // A rewrite somewhat longer than what was typed is still a rewrite.
   expect(isFixMalformed("A cafe is also fine if there isn't a suitable place nearby.\n---\n- 冠詞 a が必要", typed, pair)).toBe(false)
 })
